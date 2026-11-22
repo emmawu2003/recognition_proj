@@ -6,20 +6,30 @@ output: html_document
 ---
 
 ```{r setup, include=FALSE}
-dim(train)
-names(train)
-table(train$Activity)
-unique(train$subject)
+install.packages("glmnet")
+library(glmnet)
 ```
 
-## R Markdown
-
-This is an R Markdown document. Markdown is a simple formatting syntax for authoring HTML, PDF, and MS Word documents. For more details on using R Markdown see <http://rmarkdown.rstudio.com>.
-
-When you click the **Knit** button a document will be generated that includes both content as well as the output of any embedded R code chunks within the document. You can embed an R code chunk like this:
+the output of any embedded R code chunks within the document. You can embed an R code chunk like this:
 
 ```{r cars}
-summary(cars)
+
+
+feature_names <- setdiff(
+  names(train),
+  c("subject", "Activity")
+)
+
+activity_levels <- sort(unique(as.character(train$Activity)))
+
+y_train <- factor(train$Activity, levels = activity_levels)
+y_test <- factor(test$Activity, levels = activity_levels)
+
+stopifnot(
+  length(intersect(train$subject, test$subject)) == 0,
+  !anyNA(y_test)
+
+)
 ```
 
 ## Including Plots
@@ -27,7 +37,185 @@ summary(cars)
 You can also embed plots, for example:
 
 ```{r pressure, echo=FALSE}
-plot(pressure)
+set.seed(625)
+
+subjects <- unique(train$subject)
+
+subject_folds <- sample(
+  rep(1:5, length.out = length(subjects))
+)
+
+fold_id <- subject_folds[
+  match(train$subject, subjects)
+]
+
+# 查看各参与者属于哪一折
+data.frame(
+  subject = subjects,
+  fold = subject_folds
+)
+
 ```
 
-Note that the `echo = FALSE` parameter was added to the code chunk to prevent printing of the R code that generated the plot.
+```{r }
+# 提前固定候选 lambda
+lambda_grid <- 10^seq(2, -4, length.out = 30)
+
+# 保存每个训练窗口在被留出时的预测
+cv_predictions <- matrix(
+  NA_character_,
+  nrow = nrow(train),
+  ncol = length(lambda_grid)
+)
+
+for (fold in 1:5) {
+  message("Running fold ", fold, " / 5")
+
+  fit_rows <- fold_id != fold
+  valid_rows <- fold_id == fold
+
+  # 只用这一折的训练数据学习均值、标准差和 PCA
+  fold_pca <- prcomp(
+    as.matrix(train[fit_rows, feature_names]),
+    center = TRUE,
+    scale. = TRUE,
+    rank. = 10
+  )
+
+  x_fit <- fold_pca$x[, 1:10, drop = FALSE]
+
+  # 用已经学好的变换处理验证数据
+  x_valid <- predict(
+    fold_pca,
+    newdata = as.matrix(train[valid_rows, feature_names])
+  )[, 1:10, drop = FALSE]
+
+  fold_model <- glmnet(
+    x = x_fit,
+    y = y_train[fit_rows],
+    family = "multinomial",
+    alpha = 0,
+    lambda = lambda_grid,
+    standardize = FALSE
+  )
+
+  cv_predictions[valid_rows, ] <- predict(
+    fold_model,
+    newx = x_valid,
+    s = lambda_grid,
+    type = "class"
+  )
+}
+
+stopifnot(!anyNA(cv_predictions))
+
+
+```
+
+```{r }
+macro_f1 <- function(actual, predicted, activity_levels) {
+  cm <- table(
+    factor(actual, levels = activity_levels),
+    factor(predicted, levels = activity_levels)
+  )
+
+  denominator <- rowSums(cm) + colSums(cm)
+
+  f1 <- ifelse(
+    denominator > 0,
+    2 * diag(cm) / denominator,
+    NA_real_
+  )
+
+  mean(f1, na.rm = TRUE)
+}
+
+# 每个 lambda 先逐人评分，再对参与者等权平均
+cv_scores <- vapply(
+  seq_along(lambda_grid),
+  function(j) {
+    person_scores <- vapply(
+      subjects,
+      function(person) {
+        rows <- train$subject == person
+
+        macro_f1(
+          y_train[rows],
+          cv_predictions[rows, j],
+          activity_levels
+        )
+      },
+      numeric(1)
+    )
+
+    mean(person_scores)
+  },
+  numeric(1)
+)
+
+# 分数相同时，选候选序列中更大的 lambda
+best_index <- which.max(cv_scores)
+best_lambda <- lambda_grid[best_index]
+
+data.frame(
+  best_lambda = best_lambda,
+  validation_macro_f1 = cv_scores[best_index]
+)
+
+```
+
+
+
+```{r }
+pca_50 <- prcomp(
+  as.matrix(train[, feature_names]),
+  center = TRUE,
+  scale. = TRUE,
+  rank. = 50
+)
+
+x_train_50 <- pca_50$x[, 1:50, drop = FALSE]
+
+ridge_50 <- glmnet(
+  x = x_train_50,
+  y = y_train,
+  family = "multinomial",
+  alpha = 0,
+  lambda = lambda_grid,
+  standardize = TRUE,
+  control = list(maxit = 1000000)
+)
+
+
+```
+
+
+
+```{r}
+# 测试数据使用训练集学到的 PCA 变换
+x_test_50 <- predict(
+  pca_50,
+  newdata = as.matrix(test[, feature_names])
+)[, 1:50, drop = FALSE]
+
+predicted_50 <- as.vector(
+  predict(
+    ridge_50,
+    newx = x_test_50,
+    s = best_lambda,
+    type = "class"
+  )
+)
+
+# 行是真实活动，列是预测活动
+table(
+  Actual = y_test,
+  Predicted = factor(
+    predicted_50,
+    levels = activity_levels
+  )
+)
+```
+
+
+
