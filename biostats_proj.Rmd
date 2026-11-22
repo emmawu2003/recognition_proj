@@ -6,7 +6,10 @@ output: html_document
 ---
 
 ```{r setup, include=FALSE}
-knitr::opts_chunk$set(echo = TRUE)
+dim(train)
+names(train)
+table(train$Activity)
+unique(train$subject)
 ```
 
 ## R Markdown
