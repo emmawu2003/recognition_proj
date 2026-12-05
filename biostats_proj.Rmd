@@ -5,754 +5,383 @@ date: "2026-11-22"
 output: html_document
 ---
 
-# Summary
+# Prepare the dataset and r pacakge
 
+```{r }
+Sys.setenv(OPENBLAS_NUM_THREADS = "1",
+           MKL_NUM_THREADS = "1",
+           OMP_NUM_THREADS = "1")
 
+set.seed(42)
+dir.create("data", showWarnings = FALSE)
+dir.create("results", showWarnings = FALSE)
 
-```{r dataset}
-library(glmnet)
+classes <- 1:6
+activities <- c("Walking", "Upstairs", "Downstairs",
+                "Sitting", "Standing", "Lying")
+lambdas <- c(10, 1, 0.1, 0.01, 0.001)
 
-feature_names <- setdiff(
-  names(train),
-  c("subject", "Activity")
-)
-
-activity_levels <- sort(unique(as.character(train$Activity)))
-
-x_train <- as.matrix(train[, feature_names])
-x_test <- as.matrix(test[, feature_names])
-
-y_train <- factor(train$Activity, levels = activity_levels)
-y_test <- factor(test$Activity, levels = activity_levels)
-
-subject_train <- train$subject
-
-pc_choices <- c(10, 50, 100)
-lambda_grid <- 10^seq(2, -4, length.out = 30)
-
-outer_folds <- 5
-inner_folds <- 4
-
-
-allowed_f1_drop <- 0.005
+tolerance <- 0.01
+dims <- c(LR5 = 5L, LR50 = 50L, OvR50 = 50L)
 
 ```
 
 
-## Understanding the PCA
+```{r }
+url <- paste0("https://archive.ics.uci.edu/static/public/240/",
+              "human+activity+recognition+using+smartphones.zip")
+zip_path <- file.path("data", "uci_har.zip")
 
-```{r PCA for train}
-
-make_subject_folds <- function(subject, nfolds, seed) {
-  set.seed(seed)
-
-  people <- sample(unique(subject))
-
-  stopifnot(length(people) >= nfolds)
-
-  person_fold <- rep(
-    seq_len(nfolds),
-    length.out = length(people)
-  )
-
-  person_fold[match(subject, people)]
+if (!file.exists(zip_path)) {
+  temporary <- paste0(zip_path, ".tmp")
+  status <- download.file(url, temporary, mode = "wb")
+  stopifnot(status == 0, file.rename(temporary, zip_path))
 }
 
-evaluate_predictions <- function(actual, predicted, classes) {
-  cm <- table(
-    Actual = factor(actual, levels = classes),
-    Predicted = factor(predicted, levels = classes)
-  )
+root <- file.path("data", "UCI HAR Dataset")
+if (!file.exists(file.path(root, "test", "X_test.txt"))) {
+  unzip(zip_path, files = "UCI HAR Dataset.zip", exdir = "data")
+  unzip(file.path("data", "UCI HAR Dataset.zip"), exdir = "data")
+}
 
-  correct <- diag(cm)
-  actual_n <- rowSums(cm)
-  predicted_n <- colSums(cm)
-
-  recall <- numeric(length(classes))
-  precision <- numeric(length(classes))
-
-  recall[actual_n > 0] <- (
-    correct[actual_n > 0] / actual_n[actual_n > 0]
-  )
-
-  precision[predicted_n > 0] <- (
-    correct[predicted_n > 0] / predicted_n[predicted_n > 0]
-  )
-
-  f1 <- numeric(length(classes))
-  valid <- precision + recall > 0
-
-  f1[valid] <- (
-    2 * precision[valid] * recall[valid] /
-      (precision[valid] + recall[valid])
-  )
+read_split <- function(split) {
+  path <- function(prefix) {
+    file.path(root, split, paste0(prefix, "_", split, ".txt"))
+  }
 
   list(
-    accuracy = sum(correct) / sum(cm),
-    macro_f1 = mean(f1),
-    confusion = cm,
-    per_activity = data.frame(
-      Activity = classes,
-      Correct = as.integer(correct),
-      Total = as.integer(actual_n),
-      Recall = as.numeric(recall),
-      Precision = as.numeric(precision),
-      F1 = as.numeric(f1)
-    )
+    x = matrix(scan(path("X"), quiet = TRUE), ncol = 561, byrow = TRUE),
+    y = scan(path("y"), what = integer(), quiet = TRUE),
+    subject = scan(path("subject"), what = integer(), quiet = TRUE)
   )
 }
 
-class_from_scores <- function(scores, classes) {
+train <- read_split("train")
+test <- read_split("test")
+
+stopifnot(
+  nrow(train$x) == 7352L, nrow(test$x) == 2947L,
+  length(train$y) == nrow(train$x), length(test$y) == nrow(test$x),
+  length(train$subject) == nrow(train$x),
+  length(test$subject) == nrow(test$x),
+  length(intersect(train$subject, test$subject)) == 0L,
+  !anyNA(train$x), !anyNA(test$x)
+)
+
+
+```
+
+```{r }
+standardize <- function(x, pp) {
+  sweep(sweep(x, 2, pp$center, "-"), 2, pp$scale, "/")
+}
+
+fit_pca <- function(x) {
+  scaled <- scale(x)
+  pp <- list(center = attr(scaled, "scaled:center"),
+             scale = attr(scaled, "scaled:scale"))
+  pp$scale[pp$scale == 0] <- 1
+  z <- standardize(x, pp)
+  pp$rotation <- eigen(crossprod(z), symmetric = TRUE)$vectors[, 1:50]
+  pp
+}
+
+fit_model <- function(x, y, kind, lambda) {
+  fit_one <- function(response, family, label) {
+    fit <- tryCatch(
+      glmnet::glmnet(
+        x = x,
+        y = response,
+        family = family,
+        alpha = 0,
+        lambda = lambda,
+        standardize = TRUE,
+        maxit = 1000000
+      ),
+      error = function(e) {
+        stop(label, " 拟合失败：", conditionMessage(e), call. = FALSE)
+      }
+    )
+
+    if (!isTRUE(all.equal(fit$lambda, lambda, check.attributes = FALSE))) {
+      stop(label, " 只拟合了部分 lambda。请检查上方的收敛警告。",
+           call. = FALSE)
+    }
+
+    fit
+  }
+
+  if (kind == "OvR50") {
+    return(lapply(classes, function(k) {
+      fit_one(as.integer(y == k), "binomial", paste("OvR50, class", k))
+    }))
+  }
+
+  fit_one(factor(y, levels = classes), "multinomial", kind)
+}
+
+model_scores <- function(model, x, kind, lambda) {
+  if (kind == "OvR50") {
+    return(do.call(cbind, lapply(model, function(binary_model) {
+      as.numeric(predict(binary_model, newx = x, s = lambda, type = "response"))
+    })))
+  }
+
+  p <- predict(model, newx = x, s = lambda, type = "response")
+  matrix(p[, as.character(classes), 1, drop = FALSE], ncol = length(classes))
+}
+
+classify <- function(scores) {
   classes[max.col(scores, ties.method = "first")]
 }
 
-score_gap <- function(scores) {
-  ordered <- t(apply(scores, 1, sort, decreasing = TRUE))
-  ordered[, 1] - ordered[, 2]
+confidence <- function(scores, rule) {
+  top <- max.col(scores, ties.method = "first")
+  index <- cbind(seq_len(nrow(scores)), top)
+  top_prob <- scores[index]
+
+  if (rule == "max") return(top_prob)
+
+  scores[index] <- -Inf
+  top_prob - scores[cbind(seq_len(nrow(scores)),
+                          max.col(scores, ties.method = "first"))]
+}
+
+confusion <- function(actual, predicted) {
+  matrix(
+    tabulate((predicted - 1L) * 6L + actual, nbins = 36L),
+    nrow = 6L, dimnames = list(Actual = activities, Predicted = activities)
+  )
+}
+
+macro_f1 <- function(actual, predicted) {
+  m <- confusion(actual, predicted)
+  denom <- rowSums(m) + colSums(m)
+  mean(ifelse(denom > 0, 2 * diag(m) / denom, 0))
 }
 
 ```
 
+```{r }
 
+subjects <- sample(sort(unique(train$subject)))
+subject_fold <- setNames(rep(1:5, length.out = length(subjects)), subjects)
+fold <- unname(subject_fold[as.character(train$subject)])
 
+oof <- setNames(lapply(names(dims), function(kind) {
+  array(NA_real_, dim = c(length(train$y), 6L, length(lambdas)))
+}), names(dims))
 
+for (f in 1:5) {
+  tr <- which(fold != f)
+  va <- which(fold == f)
+  stopifnot(length(intersect(train$subject[tr], train$subject[va])) == 0L)
 
+  pp_fold <- fit_pca(train$x[tr, , drop = FALSE])
+  z_train <- standardize(train$x[tr, , drop = FALSE], pp_fold) %*% pp_fold$rotation
+  z_valid <- standardize(train$x[va, , drop = FALSE], pp_fold) %*% pp_fold$rotation
 
-```{r cars}
+  for (kind in names(dims)) {
+    columns <- seq_len(dims[[kind]])
+    model <- fit_model(z_train[, columns, drop = FALSE],
+                       train$y[tr], kind, lambdas)
 
-
-fit_ridge <- function(x, y, family, lambdas, context) {
-  fit <- glmnet(
-    x = x,
-    y = y,
-    family = family,
-    alpha = 0,
-    lambda = lambdas,
-    standardize = TRUE,
-    control = list(maxit = 1000000)
-  )
-
-  if (
-    fit$jerr != 0 ||
-    length(fit$lambda) != length(lambdas)
-  ) {
-    stop(
-      context,
-      ": lambda 路径未完整拟合，jerr = ",
-      fit$jerr,
-      "。请先解决收敛问题，再继续比较。"
-    )
-  }
-
-  fit
-}
-```
-
-## Including Plots
-
-You can also embed plots, for example:
-
-```{r pressure, echo=FALSE}
-tune_models <- function(
-  x, y, subject, pcs, lambdas, classes, nfolds, seed
-) {
-  fold_id <- make_subject_folds(subject, nfolds, seed)
-
-  binary_loss <- array(
-    0,
-    dim = c(length(lambdas), length(pcs), length(classes))
-  )
-
-  multiclass_correct <- matrix(
-    0,
-    nrow = length(lambdas),
-    ncol = length(pcs)
-  )
-
-  for (fold in seq_len(nfolds)) {
-    validation <- fold_id == fold
-    training <- !validation
-
-    if (any(table(factor(y[training], levels = classes)) == 0)) {
-      stop("某个训练折缺少活动类别，请检查参与者分组。")
-    }
-
-    pca <- prcomp(
-      x[training, , drop = FALSE],
-      center = TRUE,
-      scale. = TRUE,
-      rank. = max(pcs)
-    )
-
-    z_training <- pca$x
-    z_validation <- predict(
-      pca,
-      newdata = x[validation, , drop = FALSE]
-    )
-
-    for (j in seq_along(pcs)) {
-      k <- pcs[j]
-
-      train_k <- z_training[, seq_len(k), drop = FALSE]
-      valid_k <- z_validation[, seq_len(k), drop = FALSE]
-
-      multi_fit <- fit_ridge(
-        train_k,
-        y[training],
-        "multinomial",
-        lambdas,
-        sprintf("CV fold %d, multiclass, %d PCs", fold, k)
+    for (j in seq_along(lambdas)) {
+      oof[[kind]][va, , j] <- model_scores(
+        model, z_valid[, columns, drop = FALSE], kind, lambdas[j]
       )
-
-      multi_prediction <- predict(
-        multi_fit,
-        newx = valid_k,
-        s = lambdas,
-        type = "class"
-      )
-
-      multiclass_correct[, j] <- (
-        multiclass_correct[, j] +
-          colSums(sweep(
-            multi_prediction,
-            1,
-            as.character(y[validation]),
-            "=="
-          ))
-      )
-
-      for (a in seq_along(classes)) {
-        binary_train <- as.integer(y[training] == classes[a])
-        binary_valid <- as.integer(y[validation] == classes[a])
-
-        binary_fit <- fit_ridge(
-          train_k,
-          binary_train,
-          "binomial",
-          lambdas,
-          sprintf("CV fold %d, %s, %d PCs", fold, classes[a], k)
-        )
-
-        probability <- predict(
-          binary_fit,
-          newx = valid_k,
-          s = lambdas,
-          type = "response"
-        )
-
-        probability <- pmin(
-          pmax(probability, 1e-15),
-          1 - 1e-15
-        )
-
-        loss <- -(
-          binary_valid * log(probability) +
-            (1 - binary_valid) * log(1 - probability)
-        )
-
-        binary_loss[, j, a] <- (
-          binary_loss[, j, a] + colSums(loss)
-        )
-      }
     }
   }
-
-  binary_loss <- binary_loss / nrow(x)
-  multiclass_accuracy <- multiclass_correct / nrow(x)
-
-  fast_index <- match(10, pcs)
-  fast_lambda <- numeric(length(classes))
-  expert_rows <- vector("list", length(classes))
-
-  for (a in seq_along(classes)) {
-    fast_lambda[a] <- lambdas[
-      which.min(binary_loss[, fast_index, a])
-    ]
-
-    loss_matrix <- binary_loss[, , a]
-
-    # 并列时优先较少主成分，再优先较大 lambda
-    best <- which(
-      loss_matrix == min(loss_matrix),
-      arr.ind = TRUE
-    )[1, ]
-
-    expert_rows[[a]] <- data.frame(
-      Activity = classes[a],
-      PCs = pcs[best[2]],
-      lambda = lambdas[best[1]],
-      CV_log_loss = loss_matrix[best[1], best[2]]
-    )
-  }
-
-  best_multi <- which(
-    multiclass_accuracy == max(multiclass_accuracy),
-    arr.ind = TRUE
-  )[1, ]
-
-  list(
-    fast = data.frame(
-      Activity = classes,
-      PCs = 10,
-      lambda = fast_lambda
-    ),
-    expert = do.call(rbind, expert_rows),
-    multiclass = data.frame(
-      PCs = pcs[best_multi[2]],
-      lambda = lambdas[best_multi[1]],
-      CV_accuracy = multiclass_accuracy[
-        best_multi[1], best_multi[2]
-      ]
-    )
-  )
+  message("Completed validation fold ", f, "/5")
 }
+
+stopifnot(!any(vapply(oof, anyNA, logical(1))))
+
+best_index <- vapply(names(dims), function(kind) {
+  scores <- vapply(seq_along(lambdas), function(j) {
+    macro_f1(train$y, classify(oof[[kind]][, , j]))
+  }, numeric(1))
+  which.max(scores)
+}, integer(1))
+best_lambda <- setNames(lambdas[best_index], names(dims))
 
 ```
 
 ```{r }
-# 提前固定候选 lambda
-lambda_grid <- 10^seq(2, -4, length.out = 30)
+light_oof <- oof$LR5[, , best_index[["LR5"]]]
+light_label <- classify(light_oof)
+heavy_label <- classify(oof$OvR50[, , best_index[["OvR50"]]])
+reference_f1 <- macro_f1(train$y, heavy_label)
 
-# 保存每个训练窗口在被留出时的预测
-cv_predictions <- matrix(
-  NA_character_,
-  nrow = nrow(train),
-  ncol = length(lambda_grid)
-)
+curve <- do.call(rbind, lapply(c("max", "margin"), function(rule) {
+  conf <- confidence(light_oof, rule)
+  thresholds <- unique(c(0, quantile(conf, seq(0, 1, 0.01)), Inf))
 
-for (fold in 1:5) {
-  message("Running fold ", fold, " / 5")
+  do.call(rbind, lapply(thresholds, function(threshold) {
+    early <- conf >= threshold
+    predicted <- ifelse(early, light_label, heavy_label)
 
-  fit_rows <- fold_id != fold
-  valid_rows <- fold_id == fold
+    data.frame(rule = rule, threshold = threshold,
+               early_exit = mean(early),
+               macro_f1 = macro_f1(train$y, predicted))
+  }))
+}))
 
-  # 只用这一折的训练数据学习均值、标准差和 PCA
-  fold_pca <- prcomp(
-    as.matrix(train[fit_rows, feature_names]),
-    center = TRUE,
-    scale. = TRUE,
-    rank. = 10
-  )
+eligible <- curve[curve$macro_f1 >= reference_f1 - tolerance, ]
+chosen <- eligible[order(-eligible$early_exit, -eligible$macro_f1), ][1, ]
+write.csv(curve, "results/validation_curve.csv", row.names = FALSE)
+write.csv(chosen, "results/chosen_rule.csv", row.names = FALSE)
+write.csv(data.frame(model = names(best_lambda), lambda = best_lambda),
+          "results/chosen_lambdas.csv", row.names = FALSE)
 
-  x_fit <- fold_pca$x[, 1:10, drop = FALSE]
-
-  # 用已经学好的变换处理验证数据
-  x_valid <- predict(
-    fold_pca,
-    newdata = as.matrix(train[valid_rows, feature_names])
-  )[, 1:10, drop = FALSE]
-
-  fold_model <- glmnet(
-    x = x_fit,
-    y = y_train[fit_rows],
-    family = "multinomial",
-    alpha = 0,
-    lambda = lambda_grid,
-    standardize = FALSE
-  )
-
-  cv_predictions[valid_rows, ] <- predict(
-    fold_model,
-    newx = x_valid,
-    s = lambda_grid,
-    type = "class"
-  )
+png("results/validation_curve.png", width = 1000, height = 650, res = 120)
+plot(curve$early_exit, curve$macro_f1, type = "n",
+     xlab = "Early-exit rate", ylab = "Grouped out-of-fold macro-F1",
+     main = "Validation trade-off")
+for (rule in c("max", "margin")) {
+  part <- curve[curve$rule == rule, ]
+  part <- part[order(part$early_exit), ]
+  lines(part$early_exit, part$macro_f1,
+        col = if (rule == "max") "#1768AC" else "#B24C32", lwd = 2)
 }
-
-stopifnot(!anyNA(cv_predictions))
+abline(h = reference_f1 - tolerance, lty = 2, col = "gray40")
+points(chosen$early_exit, chosen$macro_f1, pch = 19)
+legend("bottomleft", c("Max probability", "Top-two margin", "Selection floor"),
+       col = c("#1768AC", "#B24C32", "gray40"), lty = c(1, 1, 2), bty = "n")
+invisible(dev.off())
 
 
 ```
 
 ```{r }
-fit_system <- function(x, y, settings, classes, pcs, lambdas) {
-  pca <- prcomp(
-    x,
-    center = TRUE,
-    scale. = TRUE,
-    rank. = max(pcs)
-  )
 
-  z <- pca$x
+pp <- fit_pca(train$x)
+z_train <- standardize(train$x, pp) %*% pp$rotation
 
-  fast_models <- setNames(vector("list", length(classes)), classes)
-  expert_models <- setNames(vector("list", length(classes)), classes)
+models <- setNames(lapply(names(dims), function(kind) {
+  columns <- seq_len(dims[[kind]])
+  fit_model(z_train[, columns, drop = FALSE], train$y, kind, lambdas)
+}), names(dims))
 
-  for (a in seq_along(classes)) {
-    target <- as.integer(y == classes[a])
-    expert_k <- settings$expert$PCs[a]
+predict_baseline <- function(x, kind) {
+  columns <- seq_len(dims[[kind]])
+  pcs <- standardize(x, pp) %*% pp$rotation[, columns, drop = FALSE]
+  classify(model_scores(models[[kind]], pcs, kind, best_lambda[[kind]]))
+}
 
-    fast_models[[a]] <- fit_ridge(
-      z[, 1:10, drop = FALSE],
-      target,
-      "binomial",
-      lambdas,
-      paste("Fast", classes[a])
-    )
+predict_cascade <- function(x) {
+  z <- standardize(x, pp)
+  first <- z %*% pp$rotation[, 1:5, drop = FALSE]
+  prob <- model_scores(models$LR5, first, "LR5", best_lambda[["LR5"]])
+  predicted <- classify(prob)
+  early <- confidence(prob, chosen$rule) >= chosen$threshold
 
-    expert_models[[a]] <- fit_ridge(
-      z[, seq_len(expert_k), drop = FALSE],
-      target,
-      "binomial",
-      lambdas,
-      paste("Expert", classes[a])
+  if (any(!early)) {
+    rest <- z[!early, , drop = FALSE] %*% pp$rotation[, 6:50, drop = FALSE]
+    full <- cbind(first[!early, , drop = FALSE], rest)
+    predicted[!early] <- classify(
+      model_scores(models$OvR50, full, "OvR50", best_lambda[["OvR50"]])
     )
   }
 
-  multi_k <- settings$multiclass$PCs
-
-  multi_model <- fit_ridge(
-    z[, seq_len(multi_k), drop = FALSE],
-    y,
-    "multinomial",
-    lambdas,
-    "Multiclass"
-  )
-
-  list(
-    pca = pca,
-    fast = fast_models,
-    expert = expert_models,
-    multiclass = multi_model,
-    settings = settings,
-    classes = classes
-  )
+  list(predicted = predicted, early = early)
 }
 
+predictors <- list(
+  LR5 = function(x) predict_baseline(x, "LR5"),
+  LR50 = function(x) predict_baseline(x, "LR50"),
+  OvR50 = function(x) predict_baseline(x, "OvR50"),
+  Cascade = function(x) predict_cascade(x)$predicted
+)
+
+pred <- lapply(predictors, function(fn) fn(test$x))
+early <- predict_cascade(test$x)$early
+stopifnot(all(pred$Cascade == ifelse(early, pred$LR5, pred$OvR50)))
+
 ```
-
-
 
 ```{r }
-predict_system <- function(system, x, mode, threshold = NULL) {
-  classes <- system$classes
-
-  # 使用训练集均值和标准差
-  standardized <- scale(
-    x,
-    center = system$pca$center,
-    scale = system$pca$scale
-  )
-
-  project <- function(data, k) {
-    data %*% system$pca$rotation[, seq_len(k), drop = FALSE]
+times <- matrix(NA_real_, 15, length(predictors),
+                dimnames = list(NULL, names(predictors)))
+for (i in seq_len(nrow(times))) {
+  for (kind in sample(names(predictors))) {
+    fn <- predictors[[kind]]
+    elapsed <- system.time({
+      for (j in 1:5) fn(test$x)
+    })[["elapsed"]]
+    times[i, kind] <- elapsed * 1000 / 5
   }
-
-  binary_scores <- function(models, settings, z) {
-    scores <- matrix(
-      NA_real_,
-      nrow = nrow(z),
-      ncol = length(classes),
-      dimnames = list(NULL, classes)
-    )
-
-    for (a in seq_along(classes)) {
-      k <- settings$PCs[a]
-
-      scores[, a] <- as.vector(predict(
-        models[[a]],
-        newx = z[, seq_len(k), drop = FALSE],
-        s = settings$lambda[a],
-        type = "response"
-      ))
-    }
-
-    scores
-  }
-
-  if (mode == "multiclass") {
-    k <- system$settings$multiclass$PCs
-    z <- project(standardized, k)
-
-    prediction <- as.vector(predict(
-      system$multiclass,
-      newx = z,
-      s = system$settings$multiclass$lambda,
-      type = "class"
-    ))
-
-    return(list(prediction = prediction))
-  }
-
-  if (mode == "expert") {
-    k <- max(system$settings$expert$PCs)
-    z <- project(standardized, k)
-
-    scores <- binary_scores(
-      system$expert,
-      system$settings$expert,
-      z
-    )
-
-    return(list(
-      prediction = class_from_scores(scores, classes),
-      scores = scores
-    ))
-  }
-
-  z_fast <- project(standardized, 10)
-
-  fast_scores <- binary_scores(
-    system$fast,
-    system$settings$fast,
-    z_fast
-  )
-
-  fast_prediction <- class_from_scores(fast_scores, classes)
-  gap <- score_gap(fast_scores)
-
-  if (mode == "fast") {
-    return(list(
-      prediction = fast_prediction,
-      gap = gap,
-      scores = fast_scores
-    ))
-  }
-
-  stopifnot(mode == "adaptive", length(threshold) == 1)
-
-  use_expert <- gap < threshold
-  prediction <- fast_prediction
-
-  if (any(use_expert)) {
-    expert_k <- max(system$settings$expert$PCs)
-
-    # 复用已经计算出的前 10 个主成分
-    z_expert <- z_fast[use_expert, , drop = FALSE]
-
-    if (expert_k > 10) {
-      additional <- (
-        standardized[use_expert, , drop = FALSE] %*%
-          system$pca$rotation[
-            , 11:expert_k, drop = FALSE
-          ]
-      )
-
-      z_expert <- cbind(z_expert, additional)
-    }
-
-    expert_scores <- binary_scores(
-      system$expert,
-      system$settings$expert,
-      z_expert
-    )
-
-    prediction[use_expert] <- class_from_scores(
-      expert_scores,
-      classes
-    )
-  }
-
-  list(
-    prediction = prediction,
-    use_expert = use_expert,
-    gap = gap
-  )
 }
 
-```
-
-
-
-```{r}
-# 测试数据使用训练集学到的 PCA 变换
-x_test_50 <- predict(
-  pca_50,
-  newdata = as.matrix(test[, feature_names])
-)[, 1:50, drop = FALSE]
-
-predicted_50 <- as.vector(
-  predict(
-    ridge_50,
-    newx = x_test_50,
-    s = best_lambda,
-    type = "class"
-  )
+test_metrics <- data.frame(
+  model = names(pred),
+  macro_f1 = vapply(pred, function(p) macro_f1(test$y, p), numeric(1)),
+  accuracy = vapply(pred, function(p) mean(test$y == p), numeric(1)),
+  early_exit = c(NA, NA, NA, mean(early)),
+  ovr_calls_per_window = c(0, 0, 6, 6 * mean(!early)),
+  median_ms_per_test_batch = apply(times, 2, median)
 )
+write.csv(test_metrics, "results/test_metrics.csv", row.names = FALSE)
 
-# 行是真实活动，列是预测活动
-table(
-  Actual = y_test,
-  Predicted = factor(
-    predicted_50,
-    levels = activity_levels
-  )
-)
+activity_results <- data.frame(activity = activities)
+for (kind in names(pred)) {
+  m <- confusion(test$y, pred[[kind]])
+  activity_results[[paste0("recall_", kind)]] <- diag(m) / rowSums(m)
+  write.csv(m, file.path("results", paste0("confusion_", kind, ".csv")))
+}
+
+light_ok <- pred$LR5 == test$y
+heavy_ok <- pred$OvR50 == test$y
+activity_results$deferred <- vapply(classes, function(k) {
+  sum(test$y == k & !early)
+}, integer(1))
+activity_results$corrected <- vapply(classes, function(k) {
+  sum(test$y == k & !early & !light_ok & heavy_ok)
+}, integer(1))
+activity_results$new_errors <- vapply(classes, function(k) {
+  sum(test$y == k & !early & light_ok & !heavy_ok)
+}, integer(1))
+write.csv(activity_results, "results/activity_analysis.csv", row.names = FALSE)
+
+
 ```
-
 
 ```{r }
-library(glmnet)
+set.seed(42)
+blocks <- split(seq_along(test$y), test$subject)
+draws <- replicate(1000, sample.int(length(blocks), replace = TRUE),
+                   simplify = FALSE)
 
-x_train <- as.matrix(train[, feature_names])
-x_test  <- as.matrix(test[, feature_names])
-
-y_train <- factor(train$Activity)
-y_test  <- factor(test$Activity, levels = levels(y_train))
-
-lambda_grid <- sort(unique(lambda_grid), decreasing = TRUE)
-pc_choices <- c(10, 50, 100)
-
-# 1. 按参与者分五折，两个模型共用这份划分
-set.seed(625)
-
-subjects <- sample(unique(train$subject))
-subject_fold <- rep(1:5, length.out = length(subjects))
-fold_id <- subject_fold[match(train$subject, subjects)]
-
-# 每行是一个 lambda，每列是一个主成分数量
-cv_correct <- matrix(
-  0,
-  nrow = length(lambda_grid),
-  ncol = length(pc_choices)
-)
-
-# 2. 五折验证
-for (fold in 1:5) {
-  validation_rows <- fold_id == fold
-  training_rows <- !validation_rows
-
-  # 每轮只用四折训练数据拟合 PCA
-  # 同一次 PCA 的前 10 和前 50 个方向分别用于两个模型
-  pca_fold <- prcomp(
-    x_train[training_rows, , drop = FALSE],
-    center = TRUE,
-    scale. = TRUE,
-    rank. = max(pc_choices)
-  )
-
-  scores_training <- pca_fold$x
-  scores_validation <- predict(
-    pca_fold,
-    newdata = x_train[validation_rows, , drop = FALSE]
-  )
-
-  for (j in seq_along(pc_choices)) {
-    k <- pc_choices[j]
-
-    fit <- glmnet(
-      x = scores_training[, seq_len(k), drop = FALSE],
-      y = y_train[training_rows],
-      family = "multinomial",
-      alpha = 0,
-      lambda = lambda_grid,
-      standardize = TRUE,
-      control = list(maxit = 1000000)
-    )
-
-    # 避免在部分 lambda 未收敛时继续比较
-    if (fit$jerr != 0 ||
-        length(fit$lambda) != length(lambda_grid)) {
-      stop(sprintf(
-        "Fold %d, %d PCs: lambda 路径未完整拟合，请检查收敛。",
-        fold, k
-      ))
-    }
-
-    predictions <- predict(
-      fit,
-      newx = scores_validation[, seq_len(k), drop = FALSE],
-      s = lambda_grid,
-      type = "class"
-    )
-
-    correct <- sweep(
-      predictions,
-      MARGIN = 1,
-      STATS = as.character(y_train[validation_rows]),
-      FUN = "=="
-    )
-
-    cv_correct[, j] <- cv_correct[, j] + colSums(correct)
+contrasts <- do.call(rbind, lapply(c("OvR50", "LR50"), function(kind) {
+  delta <- function(i) {
+    macro_f1(test$y[i], pred$Cascade[i]) -
+      macro_f1(test$y[i], pred[[kind]][i])
   }
-}
 
-# 3. 分别选择最佳 lambda
-cv_accuracy <- cv_correct / nrow(x_train)
+  boot <- vapply(draws, function(draw) {
+    delta(unlist(blocks[draw], use.names = FALSE))
+  }, numeric(1))
+  ci <- quantile(boot, c(0.025, 0.975))
 
-# lambda 按从大到小排列
-# 若准确率并列，which.max 会选择较大的 lambda
-best_index <- apply(cv_accuracy, 2, which.max)
-best_lambdas <- lambda_grid[best_index]
+  data.frame(baseline = kind, delta_macro_f1 = delta(seq_along(test$y)),
+             lower_95 = unname(ci[1]), upper_95 = unname(ci[2]))
+}))
+write.csv(contrasts, "results/paired_bootstrap.csv", row.names = FALSE)
+capture.output(sessionInfo(), file = "results/session_info.txt")
 
-tuning_results <- data.frame(
-  PCs = pc_choices,
-  best_lambda = best_lambdas,
-  CV_accuracy = cv_accuracy[
-    cbind(best_index, seq_along(pc_choices))
-  ]
-)
-
-print(tuning_results)
+print(chosen, row.names = FALSE)
+print(test_metrics, row.names = FALSE)
+print(contrasts, row.names = FALSE)
 
 ```
-
 
 ```{r }
+file.path(getwd(), "results")  # 显示完整路径
+dir.exists("results")          # TRUE 表示文件夹已创建
+list.files("results")
 
-# 4. 用全部训练数据拟合最终 PCA
-pca_final <- prcomp(
-  x_train,
-  center = TRUE,
-  scale. = TRUE,
-  rank. = 100
-)
-
-scores_train <- pca_final$x
-scores_test <- predict(pca_final, newdata = x_test)
-
-final_models <- list()
-test_predictions <- list()
-test_accuracy <- numeric(length(pc_choices))
-
-for (j in seq_along(pc_choices)) {
-  k <- pc_choices[j]
-  model_name <- paste0("PC", k)
-
-  fit <- glmnet(
-    x = scores_train[, seq_len(k), drop = FALSE],
-    y = y_train,
-    family = "multinomial",
-    alpha = 0,
-    lambda = lambda_grid,
-    standardize = TRUE,
-    control = list(maxit = 1000000)
-  )
-
-  if (fit$jerr != 0 ||
-      length(fit$lambda) != length(lambda_grid)) {
-    stop(sprintf("%d PCs: 最终模型的 lambda 路径未完整拟合。", k))
-  }
-
-  predictions <- as.vector(
-    predict(
-      fit,
-      newx = scores_test[, seq_len(k), drop = FALSE],
-      s = best_lambdas[j],
-      type = "class"
-    )
-  )
-
-  final_models[[model_name]] <- fit
-  test_predictions[[model_name]] <- predictions
-  test_accuracy[j] <- mean(predictions == as.character(y_test))
-}
-
-comparison <- transform(
-  tuning_results,
-  test_accuracy = test_accuracy
-)
-
-print(comparison)
-
-# 查看两个模型的混淆矩阵
-lapply(test_predictions, function(predictions) {
-  table(
-    Actual = y_test,
-    Predicted = factor(predictions, levels = levels(y_train))
-  )
-})
 ```
+
 
 
 

@@ -1,0 +1,7 @@
+"","Walking","Upstairs","Downstairs","Sitting","Standing","Lying"
+"Walking",481,9,5,0,1,0
+"Upstairs",42,421,8,0,0,0
+"Downstairs",9,29,381,0,0,1
+"Sitting",0,2,0,420,69,0
+"Standing",1,0,0,47,484,0
+"Lying",0,0,0,6,0,531
