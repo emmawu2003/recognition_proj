@@ -1,0 +1,403 @@
+---
+title: "Exploratory data analysis: UCI HAR smartphone activity data"
+author: "Clara Bowman"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: hide
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.width = 9, fig.height = 5, dpi = 120,
+                      fig.align = "center")
+library(ggplot2)
+set.seed(42)
+```
+
+This document explores the official UCI HAR train/test split used in
+`biostats_proj.Rmd`. Its goals are to describe the data, motivate the modeling
+choices (participant-grouped validation, PCA with 5 and 50 components, ridge
+classifiers), and show where the 5-PC screener should be expected to struggle.
+
+```{r palette}
+# Activity colors: fixed order, reused in every figure (slots 1-6 of the
+# reference categorical palette). Scatter and density plots with all six
+# activities use small multiples instead of six overlapping colors.
+activities <- c("Walking", "Upstairs", "Downstairs", "Sitting", "Standing", "Lying")
+activity_cols <- setNames(
+  c("#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17"),
+  activities
+)
+split_cols <- c(Train = "#257de0", Test = "#f47230")
+axis_cols  <- c(X = "#257de0", Y = "#f47230", Z = "#00b894")
+
+theme_set(
+  theme_minimal(base_size = 12) +
+    theme(panel.grid.minor = element_blank(),
+          panel.grid.major = element_line(colour = "grey92", linewidth = 0.3),
+          strip.text = element_text(face = "bold", hjust = 0),
+          plot.title.position = "plot",
+          legend.position = "top")
+)
+```
+
+# Data
+
+```{r load}
+root <- file.path("data", "UCI HAR Dataset")
+if (!file.exists(file.path(root, "test", "X_test.txt"))) {
+  zip_path <- file.path("data", "uci_har.zip")
+  dir.create("data", showWarnings = FALSE)
+  if (!file.exists(zip_path)) {
+    download.file(paste0("https://archive.ics.uci.edu/static/public/240/",
+                         "human+activity+recognition+using+smartphones.zip"),
+                  zip_path, mode = "wb")
+  }
+  unzip(zip_path, files = "UCI HAR Dataset.zip", exdir = "data")
+  unzip(file.path("data", "UCI HAR Dataset.zip"), exdir = "data")
+}
+
+feature_names <- make.unique(
+  read.table(file.path(root, "features.txt"), stringsAsFactors = FALSE)[[2]]
+)
+
+read_split <- function(split) {
+  path <- function(prefix) file.path(root, split, paste0(prefix, "_", split, ".txt"))
+  x <- matrix(scan(path("X"), quiet = TRUE), ncol = 561, byrow = TRUE,
+              dimnames = list(NULL, feature_names))
+  list(x = x,
+       y = factor(activities[scan(path("y"), what = integer(), quiet = TRUE)],
+                  levels = activities),
+       subject = scan(path("subject"), what = integer(), quiet = TRUE))
+}
+
+train <- read_split("train")
+test  <- read_split("test")
+
+meta <- rbind(
+  data.frame(split = "Train", subject = train$subject, activity = train$y),
+  data.frame(split = "Test",  subject = test$subject,  activity = test$y)
+)
+meta$split <- factor(meta$split, levels = c("Train", "Test"))
+```
+
+```{r overview}
+overview <- data.frame(
+  Split = c("Train", "Test"),
+  Windows = c(nrow(train$x), nrow(test$x)),
+  Participants = c(length(unique(train$subject)), length(unique(test$subject))),
+  Features = c(ncol(train$x), ncol(test$x)),
+  `Windows per participant (range)` = c(
+    paste(range(table(train$subject)), collapse = "-"),
+    paste(range(table(test$subject)), collapse = "-")
+  ),
+  `Missing values` = c(sum(is.na(train$x)), sum(is.na(test$x))),
+  check.names = FALSE
+)
+knitr::kable(overview, align = "lrrrrr")
+```
+
+Each window is 2.56 s of smartphone accelerometer and gyroscope data
+(128 samples at 50 Hz, 50% overlap). The 561 features are summary statistics
+of those signals, already scaled to [-1, 1].
+
+# Class balance
+
+```{r class-balance, fig.height = 4.5}
+props <- as.data.frame(prop.table(table(meta$split, meta$activity), 1))
+names(props) <- c("split", "activity", "prop")
+
+ggplot(props, aes(activity, prop, fill = split)) +
+  geom_col(position = position_dodge(width = 0.8), width = 0.75,
+           colour = "white", linewidth = 0.5) +
+  geom_text(aes(label = scales::percent(prop, accuracy = 1)),
+            position = position_dodge(width = 0.8), vjust = -0.4, size = 3.2,
+            colour = "grey25") +
+  scale_fill_manual(values = split_cols, name = NULL) +
+  scale_y_continuous(labels = scales::percent, expand = expansion(c(0, 0.08))) +
+  labs(title = "Activity mix is similar in train and test",
+       subtitle = "Share of windows per activity within each split",
+       x = NULL, y = NULL)
+```
+
+The six classes are close to balanced (roughly 13-19% each), and the train
+and test mixes match. 
+
+```{r per-participant, fig.height = 5.5}
+counts <- as.data.frame(table(meta$split, meta$subject, meta$activity))
+names(counts) <- c("split", "subject", "activity", "n")
+counts <- counts[counts$n > 0, ]
+counts$subject <- factor(counts$subject, levels = sort(unique(meta$subject)))
+
+ggplot(counts, aes(subject, n, fill = activity)) +
+  geom_col(width = 0.8, colour = "white", linewidth = 0.3,
+           position = position_stack(reverse = TRUE)) +
+  facet_grid(. ~ split, scales = "free_x", space = "free_x") +
+  scale_fill_manual(values = activity_cols, name = NULL) +
+  scale_y_continuous(expand = expansion(c(0, 0.03))) +
+  guides(fill = guide_legend(nrow = 1)) +
+  labs(title = "Every participant performed all six activities",
+       subtitle = "Windows per participant, stacked by activity",
+       x = "Participant ID", y = "Windows")
+```
+
+Participants contribute between
+`r min(table(meta$subject))` and `r max(table(meta$subject))` windows. Because
+all of a person's windows share their gait and phone placement, splitting by
+window rather than by person would leak information between folds.
+
+# Raw sensor signals
+
+The 561 features are derived from raw inertial signals. The plot below shows
+one window of total acceleration (gravity included) per activity for a single
+training participant.
+
+```{r raw-signals, fig.height = 5.5}
+read_signal <- function(name) {
+  matrix(scan(file.path(root, "train", "Inertial Signals",
+                        paste0(name, "_train.txt")), quiet = TRUE),
+         ncol = 128, byrow = TRUE)
+}
+acc <- lapply(c(X = "total_acc_x", Y = "total_acc_y", Z = "total_acc_z"), read_signal)
+
+example_subject <- sort(unique(train$subject))[1]
+example_rows <- vapply(activities, function(a) {
+  rows <- which(train$subject == example_subject & train$y == a)
+  rows[ceiling(length(rows) / 2)]  # a window from the middle of the bout
+}, integer(1))
+
+signals <- do.call(rbind, lapply(activities, function(a) {
+  do.call(rbind, lapply(names(acc), function(ax) {
+    data.frame(activity = a, axis = ax, time = (0:127) / 50,
+               g = acc[[ax]][example_rows[[a]], ])
+  }))
+}))
+signals$activity <- factor(signals$activity, levels = activities)
+
+ggplot(signals, aes(time, g, colour = axis)) +
+  geom_hline(yintercept = 0, colour = "grey80", linewidth = 0.3) +
+  geom_line(linewidth = 0.6) +
+  facet_wrap(~ activity, ncol = 3) +
+  scale_colour_manual(values = axis_cols, name = "Phone axis") +
+  labs(title = "Moving activities oscillate; still activities differ only in orientation",
+       subtitle = paste0("Total acceleration for one window per activity, participant ",
+                         example_subject),
+       x = "Time within window (s)", y = "Acceleration (g)")
+```
+
+Walking, Upstairs, and Downstairs produce periodic signals that look alike at
+this scale. Sitting, Standing, and Lying are nearly flat, and they differ mainly
+in which axis carries gravity. Lying stands out clearly, while Sitting and
+Standing have similar orientations. 
+
+# Feature redundancy
+
+```{r correlation, fig.width = 7, fig.height = 6.5}
+cor_mat <- suppressWarnings(cor(train$x))
+cor_mat[is.na(cor_mat)] <- 0
+upper <- abs(cor_mat[upper.tri(cor_mat)])
+
+cor_long <- data.frame(
+  row = rep(seq_len(561), times = 561),
+  col = rep(seq_len(561), each = 561),
+  r = as.vector(cor_mat)
+)
+
+ggplot(cor_long, aes(col, row, fill = r)) +
+  geom_raster() +
+  scale_fill_gradient2(low = "#257de0", mid = "#f4f4f4", high = "#ec4647",
+                       midpoint = 0, limits = c(-1, 1), name = "Pearson r") +
+  scale_y_reverse(expand = c(0, 0)) +
+  scale_x_continuous(expand = c(0, 0)) +
+  coord_fixed() +
+  labs(title = "The 561 features form large blocks of correlated variables",
+       subtitle = "Pairwise correlations on the training set, in the dataset's feature order",
+       x = "Feature index", y = "Feature index") +
+  theme(panel.grid = element_blank(), legend.position = "right")
+```
+
+Of the `r format(length(upper), big.mark = ",")` feature pairs,
+`r scales::percent(mean(upper > 0.9), accuracy = 0.1)` have |r| > 0.9 and
+`r scales::percent(mean(upper > 0.7), accuracy = 0.1)` have |r| > 0.7. The
+blocks follow the feature families (time vs. frequency domain, body vs.
+gravity acceleration, gyroscope). This redundancy is why a few principal
+components can carry most of the information.
+
+# Principal components
+
+```{r pca}
+pca <- prcomp(train$x, center = TRUE, scale. = TRUE)
+var_exp <- pca$sdev^2 / sum(pca$sdev^2)
+cum_exp <- cumsum(var_exp)
+pc_train <- pca$x[, 1:50]
+pc_test  <- predict(pca, test$x)[, 1:50]
+```
+
+```{r scree, fig.height = 4.5}
+scree <- data.frame(k = 1:100, cumulative = cum_exp[1:100])
+marks <- data.frame(k = c(5, 50), cumulative = cum_exp[c(5, 50)],
+                    label = c("Screener: 5 PCs", "Specialist: 50 PCs"))
+
+ggplot(scree, aes(k, cumulative)) +
+  geom_line(colour = "#257de0", linewidth = 0.8) +
+  geom_segment(data = marks, aes(x = k, xend = k, y = 0, yend = cumulative),
+               linetype = "dashed", colour = "grey50", linewidth = 0.4) +
+  geom_point(data = marks, size = 3, colour = "#257de0",
+             stroke = 1.5, fill = "white", shape = 21) +
+  geom_text(data = marks,
+            aes(label = paste0(label, "\n", scales::percent(cumulative, accuracy = 1))),
+            hjust = -0.1, vjust = 1.2, size = 3.4, colour = "grey20") +
+  scale_y_continuous(labels = scales::percent, limits = c(0, 1)) +
+  labs(title = "Five components capture over half the variance; fifty capture most of it",
+       subtitle = "Cumulative share of standardized-feature variance explained, first 100 PCs",
+       x = "Number of principal components", y = NULL)
+```
+
+The first five components explain
+`r scales::percent(cum_exp[5], accuracy = 1)` of the variance and the first
+fifty explain `r scales::percent(cum_exp[50], accuracy = 1)`. Variance
+explained is not the same as class separation, so the next plots check what
+the first components actually distinguish.
+
+```{r pc-scatter, fig.height = 6}
+scatter <- data.frame(PC1 = pc_train[, 1], PC2 = pc_train[, 2], activity = train$y)
+background <- scatter[, c("PC1", "PC2")]
+
+ggplot(scatter, aes(PC1, PC2)) +
+  geom_point(data = background, colour = "grey88", size = 0.5) +
+  geom_point(aes(colour = activity), size = 0.7, alpha = 0.6) +
+  facet_wrap(~ activity, ncol = 3) +
+  scale_colour_manual(values = activity_cols, guide = "none") +
+  labs(title = "PC1 separates moving from still activities; Sitting and Standing overlap",
+       subtitle = "Training windows on the first two PCs; each panel highlights one activity over all windows (grey)",
+       x = sprintf("PC1 (%.0f%% of variance)", 100 * var_exp[1]),
+       y = sprintf("PC2 (%.0f%% of variance)", 100 * var_exp[2]))
+```
+
+```{r pc-densities, fig.height = 7}
+dens <- do.call(rbind, lapply(1:5, function(k) {
+  data.frame(pc = paste0("PC", k), score = pc_train[, k], activity = train$y)
+}))
+dens$activity <- factor(dens$activity, levels = activities)
+
+ggplot(dens, aes(score, fill = activity)) +
+  geom_density(colour = NA, alpha = 0.85) +
+  facet_grid(activity ~ pc, scales = "free") +
+  scale_x_continuous(breaks = scales::breaks_extended(n = 3)) +
+  scale_fill_manual(values = activity_cols, guide = "none") +
+  labs(title = "What the 5-PC screener sees",
+       subtitle = "Distribution of each of the first five PC scores, by activity (training set)",
+       x = "PC score", y = NULL) +
+  theme(axis.text.y = element_blank(), panel.grid.major.y = element_blank(),
+        strip.text.y = element_text(angle = 0, hjust = 0),
+        panel.spacing.x = unit(1.2, "lines"))
+```
+
+Reading down each column shows how well that component separates the
+activities. Pairs whose rows look alike in all five columns (Sitting and
+Standing; Walking and Downstairs) are the pairs the screener must defer to the
+50-PC specialist.
+
+# Differences between participants
+
+```{r subject-effect, fig.height = 4.5}
+# Share of within-activity variance that is explained by participant,
+# pooled over activities: sum_a SS_between_subject / sum_a SS_total.
+subject_share <- vapply(1:10, function(k) {
+  s <- pc_train[, k]
+  num <- 0; den <- 0
+  for (a in activities) {
+    idx <- train$y == a
+    v <- s[idx]
+    grp_means <- ave(v, train$subject[idx])
+    num <- num + sum((grp_means - mean(v))^2)
+    den <- den + sum((v - mean(v))^2)
+  }
+  num / den
+}, numeric(1))
+
+subj_df <- data.frame(pc = factor(paste0("PC", 1:10), levels = paste0("PC", 1:10)),
+                      share = subject_share)
+
+ggplot(subj_df, aes(pc, share)) +
+  geom_col(fill = "#257de0", width = 0.65) +
+  geom_text(aes(label = scales::percent(share, accuracy = 1)),
+            vjust = -0.4, size = 3.2, colour = "grey25") +
+  scale_y_continuous(labels = scales::percent, expand = expansion(c(0, 0.1))) +
+  labs(title = "Much of the variation within an activity is explained by the participant",
+       subtitle = "Share of within-activity variance explained by participant, first 10 PCs (training set)",
+       x = NULL, y = NULL)
+```
+
+```{r subject-curves, fig.height = 5.5}
+subj_dens <- data.frame(PC1 = pc_train[, 1], activity = train$y,
+                        subject = factor(train$subject))
+
+ggplot(subj_dens, aes(PC1, group = subject)) +
+  geom_density(colour = "#257de0", alpha = 0.6, linewidth = 0.35) +
+  facet_wrap(~ activity, ncol = 3, scales = "free") +
+  labs(title = "Participants occupy different parts of the feature space for the same activity",
+       subtitle = "Distribution of PC1 within each activity; each line is one training participant (axes differ by panel)",
+       x = "PC1 score", y = NULL) +
+  theme(axis.text.y = element_blank(), panel.grid.major.y = element_blank())
+```
+
+Between-person differences are substantial, especially for the moving
+activities. A classifier tuned on windows from the same people it is
+validated on would look better than it is on new people. This is why the
+pipeline assigns whole participants to validation folds and keeps the official
+test participants separate.
+
+# Train vs. test participants
+
+```{r shift, fig.height = 4.5}
+shift <- do.call(rbind, lapply(1:4, function(k) {
+  rbind(data.frame(pc = paste0("PC", k), split = "Train", score = pc_train[, k]),
+        data.frame(pc = paste0("PC", k), split = "Test",  score = pc_test[, k]))
+}))
+shift$split <- factor(shift$split, levels = c("Train", "Test"))
+
+ggplot(shift, aes(score, colour = split)) +
+  geom_density(linewidth = 0.8, key_glyph = "path") +
+  facet_wrap(~ pc, nrow = 1, scales = "free") +
+  scale_colour_manual(values = split_cols, name = NULL) +
+  labs(title = "Test participants project onto the training PCs with similar distributions",
+       subtitle = "Test windows projected with the training-set PCA; first four PCs",
+       x = "PC score", y = NULL) +
+  theme(axis.text.y = element_blank(), panel.grid.major.y = element_blank())
+```
+
+```{r shift-table}
+shift_tab <- data.frame(
+  PC = paste0("PC", 1:5),
+  `Train mean` = colMeans(pc_train[, 1:5]),
+  `Test mean`  = colMeans(pc_test[, 1:5]),
+  `Train SD` = apply(pc_train[, 1:5], 2, sd),
+  `Test SD`  = apply(pc_test[, 1:5], 2, sd),
+  check.names = FALSE
+)
+knitr::kable(shift_tab, digits = 2, row.names = FALSE)
+```
+
+Large mean or spread differences here would warn that the validation-selected
+routing threshold may not transfer to the test participants.
+
+# Summary
+
+- The data are clean (no missing values), nearly balanced across activities,
+  and every participant contributes all six activities.
+- The 561 features are highly redundant, which supports compressing them with
+  PCA before fitting ridge classifiers.
+- The first five PCs separate moving from still activities and isolate Lying,
+  but they leave Sitting/Standing and Walking/Downstairs overlapping. Those are
+  the windows the cascade should defer.
+- Participants differ substantially within the same activity, which justifies
+  participant-grouped validation and reporting uncertainty by resampling
+  participants.
+
+```{r session, include = FALSE}
+sessionInfo()
+```
