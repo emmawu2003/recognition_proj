@@ -250,5 +250,13 @@ Statistical Software, 33*(1), 1–22. <https://doi.org/10.18637/jss.v033.i01>
 Jolliffe, I. T., & Cadima, J. (2016). Principal component analysis: A review and recent developments. *Philosophical Transactions of the
 Royal Society A, 374*, 20150202. <https://doi.org/10.1098/rsta.2015.0202>
 
-**AI disclosure.** The authors used ChatGPT to assist with R code and
-with drafting and editing this report.
+# Use of AI
+
+The authors independently developed the project idea, research question,
+and overall experimental design. The project used the publicly available
+UCI smartphone activity recognition dataset. No private data were shared
+with ChatGPT. The authors used ChatGPT to consolidate and correct R code,
+including combining the exploratory analysis and plotting notebook with
+the model-training and evaluation notebook into a single R Markdown file.
+ChatGPT also suggested a structure for the report and helped refine its
+language for clarity and concision.
