@@ -1,233 +1,234 @@
 ---
 title: "When Are Five Components Enough?"
 subtitle: "Confidence-Gated Smartphone Activity Recognition for Unseen Participants"
-author: '`Di Wu \qquad Clara Bowman\\Biostat 625 Final Project`{=latex}'
-date: "December 2026"
-abstract: |
-  Continuous human activity recognition on smartphones supports
-  applications such as fitness tracking and fall detection, yet battery
-  constraints create a need for computationally efficient models that
-  generalize to unseen users. We examine whether confidence-based
-  routing can reduce reliance on specialist classifiers while limiting
-  the loss in recognition performance. Our two-stage pipeline combines
-  principal component analysis (PCA) with adaptive prediction routing.
-  A lightweight multinomial ridge logistic regression model using five
-  principal components handles high-confidence cases. The remaining
-  cases are passed to six one-vs-rest specialist classifiers using
-  50 principal components. We tune the model hyperparameters and
-  routing threshold through participant-grouped cross-validation.
-  On nine held-out participants, the cascade achieved a macro-F1 of
-  0.898 and an overall accuracy of 89.96\%. Its macro-F1 was
-  2.07 percentage points below the always-on specialist baseline,
-  while specialist calls decreased by 51\%. Both methods had a median
-  prediction time of 68 milliseconds for the full test set, showing
-  that fewer specialist calls did not yield a measured speedup in
-  our benchmark.
+author: "Di Wu and Clara Bowman"
+date: "Biostat 625 Final Project · December 2026"
 output:
   pdf_document:
     number_sections: true
 fontsize: 11pt
 papersize: letter
 geometry: margin=1in
-indent: true
-secnumdepth: 2
 header-includes:
-  - \usepackage{graphicx}
   - \usepackage{booktabs}
+  - \usepackage{graphicx}
+abstract: |
+  We evaluated whether a five-component classifier could reduce the use of
+  50-component specialist models for smartphone activity recognition on unseen
+  participants. Five-fold participant-grouped validation selected a top-two
+  probability margin that let 48.0% of validation windows exit early. On nine
+  held-out participants, the cascade achieved macro-F1 of 0.898 and accuracy of
+  89.96%, with 51.0% fewer specialist evaluations. Its macro-F1 was 2.07
+  percentage points below the always-on ensemble, exceeding the one-point
+  tolerance used for validation. The median CPU prediction times for the full
+  test set were 68 ms for the cascade and 74 ms for the ensemble. A single
+  50-component multinomial model achieved the highest test macro-F1 (0.922).
 ---
 
-\section{Introduction}
+# Introduction
 
-\subsection{Background and Motivation}
+Smartphone-based human activity recognition uses accelerometer and gyroscope
+signals to distinguish activities such as walking, sitting, and standing
+(Anguita et al., 2013). Features derived from these signals can be redundant,
+and the amount of information needed to distinguish activities can vary. A
+classifier that uses a compact representation where possible could reduce
+computation during repeated prediction. Differences in how people move make
+it important to evaluate this approach on participants held out from training.
 
-Smartphone-based human activity recognition (HAR) uses signals from
-accelerometers and gyroscopes to identify activities such as walking,
-sitting, and standing. 
-\href{https://archive.ics.uci.edu/dataset/240/human+activity+recognition+using+smartphones}
-{UCI smartphone HAR dataset} represents each sensor window with 561
-derived features. These features capture different aspects of motion,
-but some may contain overlapping information. Principal component
-analysis (PCA) compresses these features into fewer dimensions.
-The challenge is that the information retained in a small number of
-components may be sufficient for some activities and insufficient
-for others. For mobile applications that make predictions repeatedly,
-this raises a practical question of when the additional computation
-is worthwhile. A useful system must also work for people whose
-movement patterns were absent from the training data.
+We ask how many windows can be classified using five principal components
+while keeping validation macro-F1 within one percentage point of an always-on
+50-component specialist ensemble. We compare two confidence rules, evaluate
+the selected rule on unseen participants, and measure whether fewer specialist
+evaluations translate into lower CPU prediction time.
 
-\subsection{Research Question}
+# Data and exploratory analysis
 
-Can a lightweight, confidence-based classifier reduce the use of
-specialist models while preserving activity recognition performance
-on previously unseen participants?
+The UCI Human Activity Recognition Using Smartphones dataset contains six
+activities from 30 participants. A waist-mounted smartphone recorded inertial
+signals at 50 Hz. The dataset represents each 2.56-second window, with 50%
+overlap between adjacent windows, by 561 time- and frequency-domain features.
+The official split contains 7,352 windows from 21 training participants and
+2,947 windows from nine other participants. The two partitions have similar
+activity proportions and contain no missing features.
 
-\subsection{Study Contributions}
-
-\begin{enumerate}
-    \item We implement a two-stage PCA classification pipeline.
-    A five-component multinomial ridge logistic regression model
-    handles high-confidence predictions. The remaining records are
-    passed to six one-vs-rest classifiers that use 50 components.
-
-    \item We compare two routing rules, the maximum predicted class
-    probability and the gap between the two highest probabilities,
-    using participant-grouped cross-validation.
-
-    \item In nine held-out participants, we quantify the trade-off
-    between predictive performance and specialist evaluations.
-    We use per-activity recall to identify which activities benefit
-    from additional components and measure CPU prediction time to
-    see whether fewer specialist calls shorten inference.
-\end{enumerate}
-
-\section{Data and Methods}
-
-\subsection{Dataset and evaluation split}
-
-We used the \href{https://archive.ics.uci.edu/dataset/240/human+activity+recognition+using+smartphones}
-{UCI Human Activity Recognition Using Smartphones dataset}. Thirty volunteers participated in six activities (walking, going upstairs, going downstairs, sitting, standing, and lying) while wearing a smartphone on the waist.  The phone's accelerometer and gyroscope were sampled at 50 Hz and divided into 2.56 s windows (128 samples) with 50\% overlap.  The dataset authors summarized each window with 561 time- and frequency-domain features, scaled from -1 to +1. Each window corresponds to one row of our analysis.
-
-We kept the official split, which partitions data by participant: 7,352 training windows from 21 participants and 2,947 test windows from the remaining nine volunteers. No participant appears in both sets, so the test
-set measures performance on people whose movement patterns the model
-has never seen. The test set was only used once for final evaluation. All tuning, including the choice of routing threshold, used the training
-participants only.
-
-\subsection{Exploratory data analysis}
-
-\paragraph{Data quality and balance.}
-Neither split contains missing values. The six activities are nearly balanced: each accounts for 13--19\% of windows, and the mix is
-nearly identical in the training and test sets. Each participant
-performed all six activities and contributed between 281 and 409 windows.
-Upstairs and downstairs are the smallest classes, and we report
-macro-F1 alongside accuracy so that performance on these classes
-counts equally.
-
-\paragraph{Feature redundancy.}
-Many of the 561 features are strongly correlated. Of the 157,080 feature pairs,
-23.3\% have $|r| > 0.7$ and 5.2\% have $|r| > 0.9$. After
-standardization, the first 5 principal components explain 65\% of the
-total variance and the first 50 explain 88\%. This redundancy motivates
-compressing the features with PCA before classification.
-
-\paragraph{Class separation and differences between participants.}
-
-In Figure \ref{fig:eda}a, PC1 (51\% of variance) separates moving
-from stationary activities and lying forms a distinct cluster, but
-sitting and standing occupy almost the same region. Walking and
-walking downstairs also overlap on all of the first five components.
-We therefore expected a five-component model to be least reliable on
-sitting, standing, and downstairs, which are the records a confidence
-gate should send to the specialist stage. Within a single activity,
-participants also occupy visibly different parts of the feature space,
-especially for the moving activities (Figure \ref{fig:eda}b). Because a
-participant's windows share that person's step pattern and phone placement,
-splitting windows at random would leak information between folds. This motivated the decision to
-group cross-validation folds by participant. Test windows projected
-onto the training components had similar distributions to the training
-windows (PC1 mean 0.21 and SD 15.5, compared with 0 and 16.9 in training).
-This similarity suggests that a threshold selected on the training
-participants can reasonably be applied to the test participants.
+On the training partition, 23.3% of feature pairs had absolute Pearson
+correlation above 0.7. After standardization, five and 50 principal
+components explained approximately 65% and 88% of feature variance.
+These values motivate studying a compact and a richer representation.
+Explained variance measures how much variation the projection retains.
+The classification experiments evaluate how much of that variation helps
+separate activities. The exploratory plots show substantial overlap between
+sitting and standing and variation across participants within the same
+activity (Figure \ref{fig:eda}).
 
 ```{=latex}
-\IfFileExists{results/eda_figure.png}{
-  \begin{figure}[htbp]
-    \centering
-    \includegraphics[width=\linewidth]{results/eda_figure.png}
-    \caption{Exploratory analysis of the training set.
-    (a) Windows projected on the first two principal components.
-    Each panel highlights one activity over all windows.
-    Sitting and standing overlap.
-    (b) Distribution of PC1 within each activity. Each line is one of the 21
-    training participants.}
-    \label{fig:eda}
-  \end{figure}
-}{}
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\linewidth,height=0.30\textheight,keepaspectratio]{results/eda_figure.png}
+\caption{Training-set exploratory analysis. (a) The first two principal components by activity.
+(b) Participant-level distributions of PC1 within each activity.}
+\label{fig:eda}
+\end{figure}
 ```
 
-\subsection{Grouped validation and threshold selection}
+# Methods
 
-We used five-fold cross-validation grouped by participant. All
-records from a participant stayed in the same fold. We fitted
-standardization, PCA, and the classifiers using only the training
-portion of each fold.
+## Feature representation and models
 
-We compared two confidence scores: the highest predicted class
-probability and the difference between the two highest probabilities.
-Among candidate rules whose validation macro-F1 was within one
-percentage point of OvR50, we selected the rule with the highest
-early-exit rate. We then fixed that rule and evaluated it on the
-official test set.
+We standardize features before principal component analysis (PCA) so that
+features with larger observed variances have less influence on the projection
+solely because of their scale. PCA summarizes correlated features in
+orthogonal directions (Jolliffe and Cadima, 2016). A shared PCA basis lets the
+cascade reuse the first five scores when it computes the remaining 45.
+Computing either representation still requires the precomputed input
+features.
 
-\section{Results}
+We use ridge logistic regression throughout to keep the comparison among
+representations and routing policies interpretable. Logistic models provide
+class scores for routing and require relatively little computation at
+prediction time. The ridge penalty shrinks coefficients and controls model
+complexity. The four configurations answer distinct questions:
 
-\subsection{Validation trade-off}
+- **LR5** uses multinomial ridge logistic regression on five PCs. It measures
+  recognition performance when every window receives the compact representation.
+- **LR50** uses the same model family on 50 PCs. Comparing it with LR5
+  evaluates the effect of retaining more components. It also tests whether a
+  single multiclass model can use the richer representation effectively.
+- **OvR50** fits six binary ridge logistic models on 50 PCs, one for each
+  activity. Each model learns to distinguish its class from the remaining
+  classes. The largest predicted score determines the label. Running all six
+  models for every window provides the reference for specialist usage.
+- **Cascade** runs LR5 first. It accepts sufficiently confident predictions
+  and sends the remaining windows to OvR50. Comparing it with OvR50 measures
+  the effect of making specialist evaluation conditional.
 
-The selected rule used a top-two probability margin of 0.645.
-It accepted 48.0\% of validation records at the first stage and
-achieved a validation macro-F1 of 0.8803.
+## Model selection and evaluation
+
+We grouped five-fold cross-validation by participant because overlapping
+windows and person-specific movement patterns create dependence within each
+participant. Feature scaling, PCA and classifier fitting use only the
+training portion of each fold. Each model configuration selects its ridge
+penalty by pooled out-of-fold macro-F1. The six OvR classifiers share one
+penalty to limit the tuning search.
+
+We compared the highest predicted class probability with the gap between the
+two highest probabilities. The first score measures support for the leading
+class. The second measures how far it leads the nearest alternative. We
+searched thresholds derived from out-of-fold score quantiles and included
+the always-accept and always-defer endpoints. From the candidates within
+0.010 macro-F1 of the always-on ensemble, we selected the rule with the
+highest early-exit rate. After refitting on all 21 training participants, we
+applied the fixed rule to the official test set.
+
+Macro-F1 averages class-specific F1 scores equally across the six activities.
+Accuracy summarizes the proportion of all windows classified correctly.
+Per-activity recall and confusion counts identify which activities lose
+performance and where their errors go. We report mean specialist calls per
+window separately from CPU time because they measure different aspects of
+computational cost. Timing includes feature standardization, PCA projection,
+routing where applicable, and classification for all 2,947 test windows in
+one batch. Paired bootstrap intervals resample test participants with
+replacement and retain all windows from each sampled person to preserve
+within-participant dependence.
+
+## Implementation and reporting tools
+
+We used R for preprocessing, model fitting, evaluation, and reporting.
+Base R matrix operations make the five-component and deferred projections
+explicit. The `glmnet` package fits ridge-penalized multinomial and binomial
+models using the same interface and can fit a sequence of penalties efficiently
+(Friedman et al., 2010). Exploratory graphics use `ggplot2` to compare
+activities and participants on consistent scales. R Markdown organizes the
+analysis and its outputs in one executable document. The results below use
+the committed CSVs and figures in `results/`.
+
+# Results
+
+## Validation and held-out performance
+
+The selected top-two probability margin was 0.645. It accepted 48.0% of
+validation windows and achieved macro-F1 of 0.8803, just above the
+selection floor of 0.8802 (Figure \ref{fig:routing}).
 
 ```{=latex}
-\IfFileExists{results/validation_curve.png}{
-  \begin{figure}[htbp]
-    \centering
-    \includegraphics[width=0.90\linewidth]{results/validation_curve.png}
-    \caption{Validation macro-F1 versus early-exit rate.
-    The dashed line marks the minimum acceptable score.
-    The black dot marks the selected rule.}
-    \label{fig:validation}
-  \end{figure}
-}{}
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.84\linewidth,height=0.32\textheight,keepaspectratio]{results/validation_curve.png}
+\caption{Participant-grouped validation macro-F1 against early-exit rate.
+The dashed line is the selection floor. The black dot marks the highest
+early-exit rate among eligible candidates.}
+\label{fig:routing}
+\end{figure}
 ```
-
-\subsection{Performance on unseen participants}
 
 ```{=latex}
 \begin{table}[htbp]
-  \centering
-  \caption{Performance on the 2,947 held-out test records.
-  Timing is the median for processing the full test set.}
-  \label{tab:test}
-  \begin{tabular}{lrrr}
-    \toprule
-    Model & Macro-F1 & Accuracy & Time (ms) \\
-    \midrule
-    LR5     & 0.793 & 80.22\% & 42 \\
-    LR50    & \textbf{0.922} & 92.23\% & 74 \\
-    OvR50   & 0.919 & 91.96\% & 68 \\
-    Cascade & 0.898 & 89.96\% & 68 \\
-    \bottomrule
-  \end{tabular}
+\centering
+\caption{Performance on 2,947 windows from nine held-out participants.
+CPU time is the median for the full test batch.}
+\label{tab:test}
+\begin{tabular}{lrrrr}
+\toprule
+Model & Macro-F1 & Accuracy & Calls/window & CPU time (ms) \\
+\midrule
+LR5     & 0.793 & 80.22\% & 0.00 & 46 \\
+LR50    & 0.922 & 92.23\% & 0.00 & 76 \\
+OvR50   & 0.919 & 91.96\% & 6.00 & 74 \\
+Cascade & 0.898 & 89.96\% & 2.94 & 68 \\
+\bottomrule
+\end{tabular}
 \end{table}
 ```
 
-On the test set, the cascade accepted 51.0\% of records at the first
-stage. This reduced specialist evaluations from 6.00 to 2.94 per
-record. The test macro-F1 gap relative to OvR50 was 2.07 percentage
-points, exceeding the one-point tolerance used during validation.
+On the test set, 1,502 windows exited at LR5 and 1,445 went to the
+specialists. The cascade reduced calls by 51.0% and lost 2.07 macro-F1
+percentage points relative to OvR50 (paired participant bootstrap 95% interval,
+$-3.58$ to $-0.70$ points). The test loss exceeded the validation tolerance
+(Table \ref{tab:test}).
 
-\subsection{Performance by activity}
+## Activity-level errors
 
-Walking recall was 96.6\% with five PCs and 97.0\% with 50 PCs.
-The difference was larger for sitting (58.7\% versus 85.5\%) and
-walking downstairs (58.6\% versus 90.7\%). The cascade recovered
-part of that loss, reaching 83.3\% for sitting and 82.6\% for
-walking downstairs. Its confusion matrix showed that 79 sitting
-records were classified as standing.
+Walking recall was 96.6% with LR5 and 97.0% with LR50. The gains from 50 PCs
+were larger for sitting (58.7% to 85.5%) and walking downstairs (58.6% to
+90.7%). The cascade recovered part of these gains, with recall of 83.3% for
+sitting and 82.6% for downstairs.
 
-<!-- Add the activity-level recall figure here if available. -->
+The specialists corrected 136 sitting errors among the deferred windows and
+introduced 15 new ones. The final cascade still labeled 79 sitting windows
+as standing. For downstairs, the cascade reached 82.6% recall and always-on
+OvR50 reached 91.2%. Because both use the same predictions on deferred windows,
+the remaining gap arises from windows the cascade accepted at LR5.
 
-\section{Discussion and Conclusion}
+# Discussion and conclusion
 
-The effect of PCA compression differed across activities. Five
-components preserved high walking recall, while sitting and walking
-downstairs benefited substantially from the additional components.
-Confidence-based routing reduced the number of specialist evaluations,
-with the same measured median prediction time as OvR50 for the full
-test set. The single 50-PC multinomial model achieved the highest
-test macro-F1 among the evaluated models.
+The benefit of a richer representation depended on the activity. Five PCs
+retained high walking recall, while sitting and downstairs gained substantially
+from more components. Confidence-based routing recovered some of the lost
+recall and cut specialist usage roughly in half. Its test macro-F1 loss exceeded
+the tolerance used to select the rule, showing that the validation constraint
+did not carry over to this group of unseen participants.
 
-The test set contained nine participants, and the timing benchmark
-started from precomputed features. These results describe performance
-and prediction time under this evaluation setup.
+The cascade took 6 ms less than OvR50 in the committed full-batch benchmark.
+We interpret this as a timing difference for the measured implementation.
+The benchmark begins with precomputed features and measures neither raw
+signal processing nor smartphone energy use. The nine-person test partition
+also limits the precision and scope of generalization. When predictive
+performance is the priority, LR50 is the strongest of the evaluated models
+on this test set.
 
-\paragraph{AI Disclosure.}
+# References
+
+Anguita, D., Ghio, A., Oneto, L., Parra, X., & Reyes-Ortiz, J. L. (2013).
+A public domain dataset for human activity recognition using smartphones.
+*European Symposium on Artificial Neural Networks, Computational Intelligence
+and Machine Learning*. [UCI dataset](https://doi.org/10.24432/C54S4K).
+
+Friedman, J., Hastie, T., & Tibshirani, R. (2010). Regularization paths
+for generalized linear models via coordinate descent. *Journal of
+Statistical Software, 33*(1), 1–22. <https://doi.org/10.18637/jss.v033.i01>
+
+Jolliffe, I. T., & Cadima, J. (2016). Principal component analysis: A review and recent developments. *Philosophical Transactions of the
+Royal Society A, 374*, 20150202. <https://doi.org/10.1098/rsta.2015.0202>
+
+**AI disclosure.** The authors used ChatGPT to assist with R code and
+with drafting and editing this report.
