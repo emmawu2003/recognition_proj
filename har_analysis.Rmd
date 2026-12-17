@@ -1,0 +1,853 @@
+---
+title: "Confidence-gated smartphone activity recognition"
+author: "Clara Bowman and Di Wu"
+date: "`r Sys.Date()`"
+params:
+  data_path: "data/UCI HAR Dataset"
+  download: true
+  output_dir: "results_combined"
+  max_f1_drop: 0.01
+  seed: 42
+  bootstrap: 2000
+  timing_repeats: 7
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: hide
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.width = 9, fig.height = 5, dpi = 120,
+                      fig.align = "center")
+library(ggplot2)
+Sys.setenv(OPENBLAS_NUM_THREADS = "1", MKL_NUM_THREADS = "1",
+           OMP_NUM_THREADS = "1")
+stopifnot(is.numeric(params$max_f1_drop), length(params$max_f1_drop) == 1L,
+          is.finite(params$max_f1_drop), params$max_f1_drop >= 0,
+          params$max_f1_drop <= 1)
+for (parameter in c("seed", "bootstrap", "timing_repeats")) {
+  value <- params[[parameter]]
+  minimum <- if (parameter == "seed") 0 else 1
+  stopifnot(is.numeric(value), length(value) == 1L, is.finite(value),
+            value >= minimum, value <= .Machine$integer.max, value == floor(value))
+}
+if (!requireNamespace("glmnet", quietly = TRUE)) {
+  stop('Install glmnet with install.packages("glmnet").')
+}
+dir.create(params$output_dir, recursive = TRUE, showWarnings = FALSE)
+output_file <- function(name) file.path(params$output_dir, name)
+set.seed(params$seed)
+```
+
+This report explores the UCI smartphone activity data and evaluates
+confidence-gated classification on the official participant holdout.
+
+```{r palette}
+# Activity colors: fixed order, reused in every figure (slots 1-6 of the
+# reference categorical palette). Scatter and density plots with all six
+# activities use small multiples instead of six overlapping colors.
+activities <- c("Walking", "Upstairs", "Downstairs", "Sitting", "Standing", "Lying")
+activity_cols <- setNames(
+  c("#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17"),
+  activities
+)
+split_cols <- c(Train = "#257de0", Test = "#f47230")
+axis_cols  <- c(X = "#257de0", Y = "#f47230", Z = "#00b894")
+
+theme_set(
+  theme_minimal(base_size = 12) +
+    theme(panel.grid.minor = element_blank(),
+          panel.grid.major = element_line(colour = "grey92", linewidth = 0.3),
+          strip.text = element_text(face = "bold", hjust = 0),
+          plot.title.position = "plot",
+          legend.position = "top")
+)
+```
+
+# Data
+
+```{r load}
+root <- params$data_path
+default_root <- file.path("data", "UCI HAR Dataset")
+if (!dir.exists(root)) {
+  zip_path <- if (identical(root, default_root)) file.path("data", "uci_har.zip") else root
+  if (!file.exists(zip_path)) {
+    if (!isTRUE(params$download) || !identical(root, default_root)) {
+      stop("Cannot find the dataset at ", root, ".")
+    }
+    dir.create(dirname(zip_path), recursive = TRUE, showWarnings = FALSE)
+    temporary_zip <- tempfile(tmpdir = dirname(zip_path))
+    url <- paste0("https://archive.ics.uci.edu/static/public/240/",
+                  "human+activity+recognition+using+smartphones.zip")
+    stopifnot(utils::download.file(url, temporary_zip, mode = "wb") == 0L,
+              file.rename(temporary_zip, zip_path))
+  }
+  unpack <- tempfile("uci-har-")
+  dir.create(unpack)
+  members <- utils::unzip(zip_path, list = TRUE)$Name
+  nested <- "UCI HAR Dataset.zip"
+  if (nested %in% members) {
+    utils::unzip(zip_path, files = nested, exdir = unpack)
+    zip_path <- file.path(unpack, nested)
+  }
+  utils::unzip(zip_path, exdir = unpack)
+  candidates <- c(unpack, list.dirs(unpack, recursive = TRUE))
+  valid <- file.exists(file.path(candidates, "train", "X_train.txt")) &
+           file.exists(file.path(candidates, "test", "X_test.txt"))
+  if (!any(valid)) stop("Could not locate the UCI HAR train and test files.")
+  root <- candidates[which(valid)[1L]]
+}
+
+feature_names <- make.unique(
+  read.table(file.path(root, "features.txt"), stringsAsFactors = FALSE)[[2]]
+)
+
+read_split <- function(split) {
+  path <- function(prefix) file.path(root, split, paste0(prefix, "_", split, ".txt"))
+  x <- matrix(scan(path("X"), quiet = TRUE), ncol = 561, byrow = TRUE,
+              dimnames = list(NULL, feature_names))
+  list(x = x,
+       y = factor(activities[scan(path("y"), what = integer(), quiet = TRUE)],
+                  levels = activities),
+       subject = scan(path("subject"), what = integer(), quiet = TRUE))
+}
+
+train <- read_split("train")
+test  <- read_split("test")
+
+meta <- rbind(
+  data.frame(split = "Train", subject = train$subject, activity = train$y),
+  data.frame(split = "Test",  subject = test$subject,  activity = test$y)
+)
+meta$split <- factor(meta$split, levels = c("Train", "Test"))
+```
+
+```{r overview}
+overview <- data.frame(
+  Split = c("Train", "Test"),
+  Windows = c(nrow(train$x), nrow(test$x)),
+  Participants = c(length(unique(train$subject)), length(unique(test$subject))),
+  Features = c(ncol(train$x), ncol(test$x)),
+  `Windows per participant (range)` = c(
+    paste(range(table(train$subject)), collapse = "-"),
+    paste(range(table(test$subject)), collapse = "-")
+  ),
+  `Missing values` = c(sum(is.na(train$x)), sum(is.na(test$x))),
+  check.names = FALSE
+)
+knitr::kable(overview, align = "lrrrrr")
+```
+
+Each window is 2.56 s of smartphone accelerometer and gyroscope data
+(128 samples at 50 Hz, 50% overlap). The 561 features are summary statistics
+of those signals, already scaled to [-1, 1].
+
+# Class balance
+
+```{r class-balance, fig.height = 4.5}
+props <- as.data.frame(prop.table(table(meta$split, meta$activity), 1))
+names(props) <- c("split", "activity", "prop")
+
+ggplot(props, aes(activity, prop, fill = split)) +
+  geom_col(position = position_dodge(width = 0.8), width = 0.75,
+           colour = "white", linewidth = 0.5) +
+  geom_text(aes(label = scales::percent(prop, accuracy = 1)),
+            position = position_dodge(width = 0.8), vjust = -0.4, size = 3.2,
+            colour = "grey25") +
+  scale_fill_manual(values = split_cols, name = NULL) +
+  scale_y_continuous(labels = scales::percent, expand = expansion(c(0, 0.08))) +
+  labs(title = "Activity mix is similar in train and test",
+       subtitle = "Share of windows per activity within each split",
+       x = NULL, y = NULL)
+```
+
+The six classes are close to balanced (roughly 13-19% each), and the train
+and test mixes match. 
+
+```{r per-participant, fig.height = 5.5}
+counts <- as.data.frame(table(meta$split, meta$subject, meta$activity))
+names(counts) <- c("split", "subject", "activity", "n")
+counts <- counts[counts$n > 0, ]
+counts$subject <- factor(counts$subject, levels = sort(unique(meta$subject)))
+
+ggplot(counts, aes(subject, n, fill = activity)) +
+  geom_col(width = 0.8, colour = "white", linewidth = 0.3,
+           position = position_stack(reverse = TRUE)) +
+  facet_grid(. ~ split, scales = "free_x", space = "free_x") +
+  scale_fill_manual(values = activity_cols, name = NULL) +
+  scale_y_continuous(expand = expansion(c(0, 0.03))) +
+  guides(fill = guide_legend(nrow = 1)) +
+  labs(title = "Every participant performed all six activities",
+       subtitle = "Windows per participant, stacked by activity",
+       x = "Participant ID", y = "Windows")
+```
+
+Participants contribute between
+`r min(table(meta$subject))` and `r max(table(meta$subject))` windows. Because
+all of a person's windows share their gait and phone placement, splitting by
+window rather than by person would leak information between folds.
+
+# Raw sensor signals
+
+The 561 features are derived from raw inertial signals. The plot below shows
+one window of total acceleration (gravity included) per activity for a single
+training participant.
+
+```{r raw-signals, fig.height = 5.5}
+read_signal <- function(name) {
+  matrix(scan(file.path(root, "train", "Inertial Signals",
+                        paste0(name, "_train.txt")), quiet = TRUE),
+         ncol = 128, byrow = TRUE)
+}
+acc <- lapply(c(X = "total_acc_x", Y = "total_acc_y", Z = "total_acc_z"), read_signal)
+
+example_subject <- sort(unique(train$subject))[1]
+example_rows <- vapply(activities, function(a) {
+  rows <- which(train$subject == example_subject & train$y == a)
+  rows[ceiling(length(rows) / 2)]  # a window from the middle of the bout
+}, integer(1))
+
+signals <- do.call(rbind, lapply(activities, function(a) {
+  do.call(rbind, lapply(names(acc), function(ax) {
+    data.frame(activity = a, axis = ax, time = (0:127) / 50,
+               g = acc[[ax]][example_rows[[a]], ])
+  }))
+}))
+signals$activity <- factor(signals$activity, levels = activities)
+
+ggplot(signals, aes(time, g, colour = axis)) +
+  geom_hline(yintercept = 0, colour = "grey80", linewidth = 0.3) +
+  geom_line(linewidth = 0.6) +
+  facet_wrap(~ activity, ncol = 3) +
+  scale_colour_manual(values = axis_cols, name = "Phone axis") +
+  labs(title = "Moving activities oscillate; still activities differ only in orientation",
+       subtitle = paste0("Total acceleration for one window per activity, participant ",
+                         example_subject),
+       x = "Time within window (s)", y = "Acceleration (g)")
+```
+
+Walking, Upstairs, and Downstairs produce periodic signals that look alike at
+this scale. Sitting, Standing, and Lying are nearly flat, and they differ mainly
+in which axis carries gravity. Lying stands out clearly, while Sitting and
+Standing have similar orientations. 
+
+# Feature redundancy
+
+```{r correlation, fig.width = 7, fig.height = 6.5}
+cor_mat <- suppressWarnings(cor(train$x))
+cor_mat[is.na(cor_mat)] <- 0
+upper <- abs(cor_mat[upper.tri(cor_mat)])
+
+cor_long <- data.frame(
+  row = rep(seq_len(561), times = 561),
+  col = rep(seq_len(561), each = 561),
+  r = as.vector(cor_mat)
+)
+
+ggplot(cor_long, aes(col, row, fill = r)) +
+  geom_raster() +
+  scale_fill_gradient2(low = "#257de0", mid = "#f4f4f4", high = "#ec4647",
+                       midpoint = 0, limits = c(-1, 1), name = "Pearson r") +
+  scale_y_reverse(expand = c(0, 0)) +
+  scale_x_continuous(expand = c(0, 0)) +
+  coord_fixed() +
+  labs(title = "The 561 features form large blocks of correlated variables",
+       subtitle = "Pairwise correlations on the training set, in the dataset's feature order",
+       x = "Feature index", y = "Feature index") +
+  theme(panel.grid = element_blank(), legend.position = "right")
+```
+
+Of the `r format(length(upper), big.mark = ",")` feature pairs,
+`r scales::percent(mean(upper > 0.9), accuracy = 0.1)` have |r| > 0.9 and
+`r scales::percent(mean(upper > 0.7), accuracy = 0.1)` have |r| > 0.7. The
+blocks follow the feature families (time vs. frequency domain, body vs.
+gravity acceleration, gyroscope). This redundancy is why a few principal
+components can carry most of the information.
+
+# Principal components
+
+```{r pca}
+pca <- prcomp(train$x, center = TRUE, scale. = TRUE)
+var_exp <- pca$sdev^2 / sum(pca$sdev^2)
+cum_exp <- cumsum(var_exp)
+pc_train <- pca$x[, 1:50]
+pc_test  <- predict(pca, test$x)[, 1:50]
+```
+
+```{r scree, fig.height = 4.5}
+scree <- data.frame(k = 1:100, cumulative = cum_exp[1:100])
+marks <- data.frame(k = c(5, 50), cumulative = cum_exp[c(5, 50)],
+                    label = c("Screener: 5 PCs", "Specialist: 50 PCs"))
+
+ggplot(scree, aes(k, cumulative)) +
+  geom_line(colour = "#257de0", linewidth = 0.8) +
+  geom_segment(data = marks, aes(x = k, xend = k, y = 0, yend = cumulative),
+               linetype = "dashed", colour = "grey50", linewidth = 0.4) +
+  geom_point(data = marks, size = 3, colour = "#257de0",
+             stroke = 1.5, fill = "white", shape = 21) +
+  geom_text(data = marks,
+            aes(label = paste0(label, "\n", scales::percent(cumulative, accuracy = 1))),
+            hjust = -0.1, vjust = 1.2, size = 3.4, colour = "grey20") +
+  scale_y_continuous(labels = scales::percent, limits = c(0, 1)) +
+  labs(title = "Five components capture over half the variance; fifty capture most of it",
+       subtitle = "Cumulative share of standardized-feature variance explained, first 100 PCs",
+       x = "Number of principal components", y = NULL)
+```
+
+The first five components explain
+`r scales::percent(cum_exp[5], accuracy = 1)` of the variance and the first
+fifty explain `r scales::percent(cum_exp[50], accuracy = 1)`. Variance
+explained is not the same as class separation, so the next plots check what
+the first components actually distinguish.
+
+```{r pc-scatter, fig.height = 6}
+scatter <- data.frame(PC1 = pc_train[, 1], PC2 = pc_train[, 2], activity = train$y)
+background <- scatter[, c("PC1", "PC2")]
+
+ggplot(scatter, aes(PC1, PC2)) +
+  geom_point(data = background, colour = "grey88", size = 0.5) +
+  geom_point(aes(colour = activity), size = 0.7, alpha = 0.6) +
+  facet_wrap(~ activity, ncol = 3) +
+  scale_colour_manual(values = activity_cols, guide = "none") +
+  labs(title = "PC1 separates moving from still activities; Sitting and Standing overlap",
+       subtitle = "Training windows on the first two PCs; each panel highlights one activity over all windows (grey)",
+       x = sprintf("PC1 (%.0f%% of variance)", 100 * var_exp[1]),
+       y = sprintf("PC2 (%.0f%% of variance)", 100 * var_exp[2]))
+```
+
+```{r pc-densities, fig.height = 7}
+dens <- do.call(rbind, lapply(1:5, function(k) {
+  data.frame(pc = paste0("PC", k), score = pc_train[, k], activity = train$y)
+}))
+dens$activity <- factor(dens$activity, levels = activities)
+
+ggplot(dens, aes(score, fill = activity)) +
+  geom_density(colour = NA, alpha = 0.85) +
+  facet_grid(activity ~ pc, scales = "free") +
+  scale_x_continuous(breaks = scales::breaks_extended(n = 3)) +
+  scale_fill_manual(values = activity_cols, guide = "none") +
+  labs(title = "What the 5-PC screener sees",
+       subtitle = "Distribution of each of the first five PC scores, by activity (training set)",
+       x = "PC score", y = NULL) +
+  theme(axis.text.y = element_blank(), panel.grid.major.y = element_blank(),
+        strip.text.y = element_text(angle = 0, hjust = 0),
+        panel.spacing.x = unit(1.2, "lines"))
+```
+
+Reading down each column shows how well that component separates the
+activities. Pairs whose rows look alike in all five columns (Sitting and
+Standing; Walking and Downstairs) are the pairs the screener must defer to the
+50-PC specialist.
+
+# Differences between participants
+
+```{r subject-effect, fig.height = 4.5}
+# Share of within-activity variance that is explained by participant,
+# pooled over activities: sum_a SS_between_subject / sum_a SS_total.
+subject_share <- vapply(1:10, function(k) {
+  s <- pc_train[, k]
+  num <- 0; den <- 0
+  for (a in activities) {
+    idx <- train$y == a
+    v <- s[idx]
+    grp_means <- ave(v, train$subject[idx])
+    num <- num + sum((grp_means - mean(v))^2)
+    den <- den + sum((v - mean(v))^2)
+  }
+  num / den
+}, numeric(1))
+
+subj_df <- data.frame(pc = factor(paste0("PC", 1:10), levels = paste0("PC", 1:10)),
+                      share = subject_share)
+
+ggplot(subj_df, aes(pc, share)) +
+  geom_col(fill = "#257de0", width = 0.65) +
+  geom_text(aes(label = scales::percent(share, accuracy = 1)),
+            vjust = -0.4, size = 3.2, colour = "grey25") +
+  scale_y_continuous(labels = scales::percent, expand = expansion(c(0, 0.1))) +
+  labs(title = "Much of the variation within an activity is explained by the participant",
+       subtitle = "Share of within-activity variance explained by participant, first 10 PCs (training set)",
+       x = NULL, y = NULL)
+```
+
+```{r subject-curves, fig.height = 5.5}
+subj_dens <- data.frame(PC1 = pc_train[, 1], activity = train$y,
+                        subject = factor(train$subject))
+
+ggplot(subj_dens, aes(PC1, group = subject)) +
+  geom_density(colour = "#257de0", alpha = 0.6, linewidth = 0.35) +
+  facet_wrap(~ activity, ncol = 3, scales = "free") +
+  labs(title = "Participants occupy different parts of the feature space for the same activity",
+       subtitle = "Distribution of PC1 within each activity; each line is one training participant (axes differ by panel)",
+       x = "PC1 score", y = NULL) +
+  theme(axis.text.y = element_blank(), panel.grid.major.y = element_blank())
+```
+
+Between-person differences are substantial, especially for the moving
+activities. A classifier tuned on windows from the same people it is
+validated on would look better than it is on new people. This is why the
+pipeline assigns whole participants to validation folds and keeps the official
+test participants separate.
+
+# Train vs. test participants
+
+```{r shift, fig.height = 4.5}
+shift <- do.call(rbind, lapply(1:4, function(k) {
+  rbind(data.frame(pc = paste0("PC", k), split = "Train", score = pc_train[, k]),
+        data.frame(pc = paste0("PC", k), split = "Test",  score = pc_test[, k]))
+}))
+shift$split <- factor(shift$split, levels = c("Train", "Test"))
+
+ggplot(shift, aes(score, colour = split)) +
+  geom_density(linewidth = 0.8, key_glyph = "path") +
+  facet_wrap(~ pc, nrow = 1, scales = "free") +
+  scale_colour_manual(values = split_cols, name = NULL) +
+  labs(title = "Test participants project onto the training PCs with similar distributions",
+       subtitle = "Test windows projected with the training-set PCA; first four PCs",
+       x = "PC score", y = NULL) +
+  theme(axis.text.y = element_blank(), panel.grid.major.y = element_blank())
+```
+
+```{r shift-table}
+shift_tab <- data.frame(
+  PC = paste0("PC", 1:5),
+  `Train mean` = colMeans(pc_train[, 1:5]),
+  `Test mean`  = colMeans(pc_test[, 1:5]),
+  `Train SD` = apply(pc_train[, 1:5], 2, sd),
+  `Test SD`  = apply(pc_test[, 1:5], 2, sd),
+  check.names = FALSE
+)
+knitr::kable(shift_tab, digits = 2, row.names = FALSE)
+```
+
+Large mean or spread differences here would warn that the validation-selected
+routing threshold may not transfer to the test participants.
+
+# Exploratory summary
+
+- The data are clean (no missing values), nearly balanced across activities,
+  and every participant contributes all six activities.
+- The 561 features are highly redundant, which supports compressing them with
+  PCA before fitting ridge classifiers.
+- The first five PCs separate moving from still activities and isolate Lying,
+  but they leave Sitting/Standing and Walking/Downstairs overlapping. Those are
+  the windows the cascade should defer.
+- Participants differ substantially within the same activity, which justifies
+  participant-grouped validation and reporting uncertainty by resampling
+  participants.
+
+
+# Experiment
+
+```{r experiment-setup}
+classes <- seq_along(activities)
+lambdas <- c(10, 1, 0.1, 0.01, 0.001)
+tolerance <- params$max_f1_drop
+dims <- c(LR5 = 5L, LR50 = 50L, OvR50 = 50L)
+
+# Reuse the EDA data with integer class labels for the experiment.
+train$y <- as.integer(train$y)
+test$y <- as.integer(test$y)
+stopifnot(
+  nrow(train$x) == 7352L, nrow(test$x) == 2947L,
+  length(unique(train$subject)) == 21L,
+  length(unique(test$subject)) == 9L,
+  length(intersect(train$subject, test$subject)) == 0L,
+  length(train$y) == nrow(train$x), length(test$y) == nrow(test$x),
+  length(train$subject) == nrow(train$x),
+  length(test$subject) == nrow(test$x),
+  !anyNA(train$x), !anyNA(test$x), !anyNA(train$y), !anyNA(test$y)
+)
+set.seed(params$seed)
+```
+
+## Model and metric definitions
+
+```{r model-definitions}
+standardize <- function(x, pp) {
+  sweep(sweep(x, 2, pp$center, "-"), 2, pp$scale, "/")
+}
+
+fit_pca <- function(x) {
+  scaled <- scale(x)
+  pp <- list(center = attr(scaled, "scaled:center"),
+             scale = attr(scaled, "scaled:scale"))
+  pp$scale[pp$scale == 0] <- 1
+  z <- standardize(x, pp)
+  pp$rotation <- eigen(crossprod(z), symmetric = TRUE)$vectors[, 1:50]
+  pp
+}
+
+fit_model <- function(x, y, kind, lambda) {
+  fit_one <- function(response, family, label) {
+    fit <- tryCatch(
+      glmnet::glmnet(
+        x = x,
+        y = response,
+        family = family,
+        alpha = 0,
+        lambda = lambda,
+        standardize = TRUE,
+        maxit = 1000000
+      ),
+      error = function(e) {
+        stop(label, " 拟合失败：", conditionMessage(e), call. = FALSE)
+      }
+    )
+
+    if (!isTRUE(all.equal(fit$lambda, lambda, check.attributes = FALSE))) {
+      stop(label, " 只拟合了部分 lambda。请检查上方的收敛警告。",
+           call. = FALSE)
+    }
+
+    fit
+  }
+
+  if (kind == "OvR50") {
+    return(lapply(classes, function(k) {
+      fit_one(as.integer(y == k), "binomial", paste("OvR50, class", k))
+    }))
+  }
+
+  fit_one(factor(y, levels = classes), "multinomial", kind)
+}
+
+model_scores <- function(model, x, kind, lambda) {
+  if (kind == "OvR50") {
+    return(do.call(cbind, lapply(model, function(binary_model) {
+      as.numeric(predict(binary_model, newx = x, s = lambda, type = "response"))
+    })))
+  }
+
+  p <- predict(model, newx = x, s = lambda, type = "response")
+  matrix(p[, as.character(classes), 1, drop = FALSE], ncol = length(classes))
+}
+
+classify <- function(scores) {
+  classes[max.col(scores, ties.method = "first")]
+}
+
+confidence <- function(scores, rule) {
+  top <- max.col(scores, ties.method = "first")
+  index <- cbind(seq_len(nrow(scores)), top)
+  top_prob <- scores[index]
+
+  if (rule == "max") return(top_prob)
+
+  scores[index] <- -Inf
+  top_prob - scores[cbind(seq_len(nrow(scores)),
+                          max.col(scores, ties.method = "first"))]
+}
+
+confusion <- function(actual, predicted) {
+  matrix(
+    tabulate((predicted - 1L) * 6L + actual, nbins = 36L),
+    nrow = 6L, dimnames = list(Actual = activities, Predicted = activities)
+  )
+}
+
+macro_f1 <- function(actual, predicted) {
+  m <- confusion(actual, predicted)
+  denom <- rowSums(m) + colSums(m)
+  mean(ifelse(denom > 0, 2 * diag(m) / denom, 0))
+}
+```
+
+## Participant-grouped validation
+
+```{r grouped-validation}
+subjects <- sample(sort(unique(train$subject)))
+subject_fold <- setNames(rep(1:5, length.out = length(subjects)), subjects)
+fold <- unname(subject_fold[as.character(train$subject)])
+
+oof <- setNames(lapply(names(dims), function(kind) {
+  array(NA_real_, dim = c(length(train$y), 6L, length(lambdas)))
+}), names(dims))
+
+for (f in 1:5) {
+  tr <- which(fold != f)
+  va <- which(fold == f)
+  stopifnot(length(intersect(train$subject[tr], train$subject[va])) == 0L)
+
+  pp_fold <- fit_pca(train$x[tr, , drop = FALSE])
+  z_train <- standardize(train$x[tr, , drop = FALSE], pp_fold) %*% pp_fold$rotation
+  z_valid <- standardize(train$x[va, , drop = FALSE], pp_fold) %*% pp_fold$rotation
+
+  for (kind in names(dims)) {
+    columns <- seq_len(dims[[kind]])
+    model <- fit_model(z_train[, columns, drop = FALSE],
+                       train$y[tr], kind, lambdas)
+
+    for (j in seq_along(lambdas)) {
+      oof[[kind]][va, , j] <- model_scores(
+        model, z_valid[, columns, drop = FALSE], kind, lambdas[j]
+      )
+    }
+  }
+  message("Completed validation fold ", f, "/5")
+}
+
+stopifnot(!any(vapply(oof, anyNA, logical(1))))
+
+best_index <- vapply(names(dims), function(kind) {
+  scores <- vapply(seq_along(lambdas), function(j) {
+    macro_f1(train$y, classify(oof[[kind]][, , j]))
+  }, numeric(1))
+  which.max(scores)
+}, integer(1))
+best_lambda <- setNames(lambdas[best_index], names(dims))
+
+
+participants <- unique(data.frame(participant = train$subject, fold = fold))
+write.csv(participants[order(participants$participant), ],
+          output_file("cv_participants.csv"), row.names = FALSE)
+
+cv_regularization <- do.call(rbind, lapply(names(dims), function(kind) {
+  data.frame(model = kind, lambda = lambdas,
+             macro_f1 = vapply(seq_along(lambdas), function(j) {
+               macro_f1(train$y, classify(oof[[kind]][, , j]))
+             }, numeric(1)),
+             selected = seq_along(lambdas) == best_index[[kind]])
+}))
+write.csv(cv_regularization, output_file("cv_regularization.csv"), row.names = FALSE)
+```
+
+## Routing rule selection
+
+```{r routing-selection}
+light_oof <- oof$LR5[, , best_index[["LR5"]]]
+light_label <- classify(light_oof)
+heavy_label <- classify(oof$OvR50[, , best_index[["OvR50"]]])
+reference_f1 <- macro_f1(train$y, heavy_label)
+
+curve <- do.call(rbind, lapply(c("max", "margin"), function(rule) {
+  conf <- confidence(light_oof, rule)
+  thresholds <- unique(c(0, quantile(conf, seq(0, 1, 0.01)), Inf))
+
+  do.call(rbind, lapply(thresholds, function(threshold) {
+    early <- conf >= threshold
+    predicted <- ifelse(early, light_label, heavy_label)
+
+    data.frame(rule = rule, threshold = threshold,
+               early_exit = mean(early),
+               macro_f1 = macro_f1(train$y, predicted))
+  }))
+}))
+
+eligible <- curve[curve$macro_f1 >= reference_f1 - tolerance, ]
+chosen <- eligible[order(-eligible$early_exit, -eligible$macro_f1), ][1, ]
+write.csv(curve, output_file("validation_curve.csv"), row.names = FALSE)
+write.csv(chosen, output_file("chosen_rule.csv"), row.names = FALSE)
+write.csv(data.frame(model = names(best_lambda), lambda = best_lambda),
+          output_file("chosen_lambdas.csv"), row.names = FALSE)
+
+png(output_file("validation_curve.png"), width = 1000, height = 650, res = 120)
+plot(curve$early_exit, curve$macro_f1, type = "n",
+     xlab = "Early-exit rate", ylab = "Grouped out-of-fold macro-F1",
+     main = "Validation trade-off")
+for (rule in c("max", "margin")) {
+  part <- curve[curve$rule == rule, ]
+  part <- part[order(part$early_exit), ]
+  lines(part$early_exit, part$macro_f1,
+        col = if (rule == "max") "#1768AC" else "#B24C32", lwd = 2)
+}
+abline(h = reference_f1 - tolerance, lty = 2, col = "gray40")
+points(chosen$early_exit, chosen$macro_f1, pch = 19)
+legend("bottomleft", c("Max probability", "Top-two margin", "Selection floor"),
+       col = c("#1768AC", "#B24C32", "gray40"), lty = c(1, 1, 2), bty = "n")
+invisible(dev.off())
+```
+
+```{r show-validation-curve, echo=FALSE}
+knitr::include_graphics(output_file("validation_curve.png"))
+```
+
+## Predictions on held-out participants
+
+```{r test-predictions}
+pp <- fit_pca(train$x)
+z_train <- standardize(train$x, pp) %*% pp$rotation
+
+models <- setNames(lapply(names(dims), function(kind) {
+  columns <- seq_len(dims[[kind]])
+  fit_model(z_train[, columns, drop = FALSE], train$y, kind, lambdas)
+}), names(dims))
+
+predict_baseline <- function(x, kind) {
+  columns <- seq_len(dims[[kind]])
+  pcs <- standardize(x, pp) %*% pp$rotation[, columns, drop = FALSE]
+  classify(model_scores(models[[kind]], pcs, kind, best_lambda[[kind]]))
+}
+
+predict_cascade <- function(x) {
+  z <- standardize(x, pp)
+  first <- z %*% pp$rotation[, 1:5, drop = FALSE]
+  prob <- model_scores(models$LR5, first, "LR5", best_lambda[["LR5"]])
+  predicted <- classify(prob)
+  scores <- confidence(prob, chosen$rule)
+  early <- scores >= chosen$threshold
+
+  if (any(!early)) {
+    rest <- z[!early, , drop = FALSE] %*% pp$rotation[, 6:50, drop = FALSE]
+    full <- cbind(first[!early, , drop = FALSE], rest)
+    predicted[!early] <- classify(
+      model_scores(models$OvR50, full, "OvR50", best_lambda[["OvR50"]])
+    )
+  }
+
+  list(predicted = predicted, early = early, scores = scores)
+}
+
+predictors <- list(
+  LR5 = function(x) predict_baseline(x, "LR5"),
+  LR50 = function(x) predict_baseline(x, "LR50"),
+  OvR50 = function(x) predict_baseline(x, "OvR50"),
+  Cascade = function(x) predict_cascade(x)$predicted
+)
+
+pred <- lapply(predictors, function(fn) fn(test$x))
+cascade_test <- predict_cascade(test$x)
+early <- cascade_test$early
+stopifnot(all(pred$Cascade == ifelse(early, pred$LR5, pred$OvR50)))
+```
+
+## Test metrics and activity errors
+
+```{r test-metrics}
+times <- matrix(NA_real_, params$timing_repeats, length(predictors),
+                dimnames = list(NULL, names(predictors)))
+for (i in seq_len(nrow(times))) {
+  for (kind in sample(names(predictors))) {
+    fn <- predictors[[kind]]
+    elapsed <- system.time({
+      for (j in 1:5) fn(test$x)
+    })[["elapsed"]]
+    times[i, kind] <- elapsed * 1000 / 5
+  }
+}
+
+test_metrics <- data.frame(
+  model = names(pred),
+  macro_f1 = vapply(pred, function(p) macro_f1(test$y, p), numeric(1)),
+  accuracy = vapply(pred, function(p) mean(test$y == p), numeric(1)),
+  early_exit = c(NA, NA, NA, mean(early)),
+  ovr_calls_per_window = c(0, 0, 6, 6 * mean(!early)),
+  mean_pc_scores = c(5, 50, 50, 5 + 45 * mean(!early)),
+  median_ms_per_test_batch = apply(times, 2, median)
+)
+write.csv(test_metrics, output_file("test_metrics.csv"), row.names = FALSE)
+
+activity_results <- data.frame(activity = activities)
+for (kind in names(pred)) {
+  m <- confusion(test$y, pred[[kind]])
+  activity_results[[paste0("recall_", kind)]] <- diag(m) / rowSums(m)
+  write.csv(m, output_file(paste0("confusion_", kind, ".csv")))
+}
+
+light_ok <- pred$LR5 == test$y
+heavy_ok <- pred$OvR50 == test$y
+activity_results$deferred <- vapply(classes, function(k) {
+  sum(test$y == k & !early)
+}, integer(1))
+activity_results$corrected <- vapply(classes, function(k) {
+  sum(test$y == k & !early & !light_ok & heavy_ok)
+}, integer(1))
+activity_results$new_errors <- vapply(classes, function(k) {
+  sum(test$y == k & !early & light_ok & !heavy_ok)
+}, integer(1))
+write.csv(activity_results, output_file("activity_analysis.csv"), row.names = FALSE)
+```
+
+## Participant bootstrap
+
+```{r test-bootstrap}
+set.seed(params$seed)
+blocks <- split(seq_along(test$y), test$subject)
+draws <- replicate(params$bootstrap, sample.int(length(blocks), replace = TRUE),
+                   simplify = FALSE)
+
+contrasts <- do.call(rbind, lapply(c("OvR50", "LR50"), function(kind) {
+  delta <- function(i) {
+    macro_f1(test$y[i], pred$Cascade[i]) -
+      macro_f1(test$y[i], pred[[kind]][i])
+  }
+
+  boot <- vapply(draws, function(draw) {
+    delta(unlist(blocks[draw], use.names = FALSE))
+  }, numeric(1))
+  ci <- quantile(boot, c(0.025, 0.975))
+
+  data.frame(baseline = kind, delta_macro_f1 = delta(seq_along(test$y)),
+             lower_95 = unname(ci[1]), upper_95 = unname(ci[2]))
+}))
+write.csv(contrasts, output_file("paired_bootstrap.csv"), row.names = FALSE)
+capture.output(sessionInfo(), file = output_file("session_info.txt"))
+
+print(chosen, row.names = FALSE)
+print(test_metrics, row.names = FALSE)
+print(contrasts, row.names = FALSE)
+```
+
+## Matched-budget random routing and batch timing
+
+```{r extra-evaluation}
+write.csv(data.frame(participant = test$subject, true_label = test$y,
+                     deferred = !early, routing_score = cascade_test$scores, pred),
+          output_file("test_predictions.csv"), row.names = FALSE)
+
+set.seed(params$seed)
+random_f1 <- replicate(100L, {
+  deferred <- sample.int(length(test$y), size = sum(!early))
+  random_prediction <- pred$LR5
+  random_prediction[deferred] <- pred$OvR50[deferred]
+  macro_f1(test$y, random_prediction)
+})
+write.csv(data.frame(repetition = seq_along(random_f1), macro_f1 = random_f1),
+          output_file("test_random_routing.csv"), row.names = FALSE)
+knitr::kable(data.frame(cascade = macro_f1(test$y, pred$Cascade),
+                        random_mean = mean(random_f1)),
+             digits = 4)
+
+benchmark_batches <- function(batch_size, indices) {
+  batches <- split(indices, ceiling(seq_along(indices) / batch_size))
+  elapsed <- matrix(NA_real_, params$timing_repeats, length(predictors),
+                    dimnames = list(NULL, names(predictors)))
+  for (i in seq_len(nrow(elapsed))) {
+    for (kind in sample(names(predictors))) {
+      predict_batch <- predictors[[kind]]
+      seconds <- system.time({
+        for (rows in batches) predict_batch(test$x[rows, , drop = FALSE])
+      })[["elapsed"]]
+      elapsed[i, kind] <- seconds * 1000
+    }
+  }
+  data.frame(model = colnames(elapsed), batch_size = batch_size,
+             windows = length(indices),
+             median_ms_per_pass = apply(elapsed, 2, median),
+             median_ms_per_batch = apply(elapsed, 2, median) / length(batches))
+}
+
+single_indices <- round(seq(1, nrow(test$x), length.out = 384L))
+timing <- rbind(benchmark_batches(1L, single_indices),
+                benchmark_batches(256L, seq_len(nrow(test$x))))
+write.csv(timing, output_file("test_timing.csv"), row.names = FALSE)
+knitr::kable(timing, digits = 3)
+```
+
+## Experiment summary
+
+```{r experiment-summary}
+capture.output({
+  print(chosen, row.names = FALSE)
+  cat("Allowed validation macro-F1 drop:", tolerance, "\n")
+  cat("Always-on validation macro-F1:", reference_f1, "\n")
+  cat("Validation macro-F1 floor:", reference_f1 - tolerance, "\n")
+  print(best_lambda)
+  print(test_metrics, row.names = FALSE)
+  print(contrasts, row.names = FALSE)
+  print(timing, row.names = FALSE)
+  print(sessionInfo())
+}, file = output_file("summary.txt"))
+```
