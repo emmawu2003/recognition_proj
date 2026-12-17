@@ -216,6 +216,26 @@ also limits the precision and scope of generalization. When predictive
 performance is the priority, LR50 is the strongest of the evaluated models
 on this test set.
 
+# Verification of code and reported results
+
+We checked that the official training and test partitions contained the expected
+numbers of windows and participants, with disjoint participant IDs. We parsed
+the R chunks in the combined notebook and ran its data-loading and PCA steps
+on the official data. The experiment code also contains assertions for
+participant separation within each validation fold and for agreement between
+each final cascade prediction and the model selected by its routing decision.
+
+We independently recalculated accuracy and macro-F1 from the four saved
+confusion matrices and matched the values in the test metrics table. The
+activity-level deferral counts summed to 1,445, which independently recovered
+the 51.0% early-exit rate and 2.94 specialist evaluations per window. We
+reapplied the one-point tolerance to the saved validation curve and recovered
+the reported routing rule and threshold. We checked the timing and bootstrap
+figures against the committed result tables and compiled the report with its
+figures. The scope of verification was data and PCA execution, consistency
+of the saved outputs, and report compilation. End-to-end model fitting and
+timing reproducibility remain unverified for the combined notebook.
+
 # References
 
 Anguita, D., Ghio, A., Oneto, L., Parra, X., & Reyes-Ortiz, J. L. (2013).
