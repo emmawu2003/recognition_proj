@@ -85,7 +85,7 @@ activity (Figure \ref{fig:eda}).
 
 ## Feature representation and models
 
-We standardize features before principal component analysis (PCA) so that
+We standardized features before principal component analysis (PCA) so that
 features with larger observed variances have less influence on the projection
 solely because of their scale. PCA summarizes correlated features in
 orthogonal directions (Jolliffe and Cadima, 2016). A shared PCA basis lets the
@@ -93,7 +93,7 @@ cascade reuse the first five scores when it computes the remaining 45.
 Computing either representation still requires the precomputed input
 features.
 
-We use ridge logistic regression throughout to keep the comparison among
+We used ridge logistic regression throughout to keep the comparison among
 representations and routing policies interpretable. Logistic models provide
 class scores for routing and require relatively little computation at
 prediction time. The ridge penalty shrinks coefficients and controls model
@@ -128,7 +128,7 @@ searched thresholds derived from out-of-fold score quantiles and included
 the always-accept and always-defer endpoints. From the candidates within
 0.010 macro-F1 of the always-on ensemble, we selected the rule with the
 highest early-exit rate. After refitting on all 21 training participants, we
-applied the fixed rule to the official test set.
+applied the fixed rule to the official nine participant test set.
 
 Macro-F1 averages class-specific F1 scores equally across the six activities.
 Accuracy summarizes the proportion of all windows classified correctly.
@@ -246,20 +246,6 @@ figures. The scope of verification was data and PCA execution, consistency
 of the saved outputs, and report compilation. End-to-end model fitting and
 timing reproducibility remain unverified for the combined notebook.
 
-# References
-
-Anguita, D., Ghio, A., Oneto, L., Parra, X., & Reyes-Ortiz, J. L. (2013).
-A public domain dataset for human activity recognition using smartphones.
-*European Symposium on Artificial Neural Networks, Computational Intelligence
-and Machine Learning*. [UCI dataset](https://doi.org/10.24432/C54S4K).
-
-Friedman, J., Hastie, T., & Tibshirani, R. (2010). Regularization paths
-for generalized linear models via coordinate descent. *Journal of
-Statistical Software, 33*(1), 1–22. <https://doi.org/10.18637/jss.v033.i01>
-
-Jolliffe, I. T., & Cadima, J. (2016). Principal component analysis: A review and recent developments. *Philosophical Transactions of the
-Royal Society A, 374*, 20150202. <https://doi.org/10.1098/rsta.2015.0202>
-
 # Member Contributions
 
 The project was primarily split the following way: Clara was responsible for EDA, visualization and formatting of presentation and report while Di was responsible for the model pipeline. However, both participants collaborated throughout the entire process. 
@@ -274,3 +260,17 @@ including combining the exploratory analysis and plotting notebook with
 the model-training and evaluation notebook into a single R Markdown file.
 ChatGPT also suggested a structure for the report and helped refine its
 language for clarity and concision. All suggested changes to code or the report were reviewed by the authors before implementing them.
+
+# References
+
+Anguita, D., Ghio, A., Oneto, L., Parra, X., & Reyes-Ortiz, J. L. (2013).
+A public domain dataset for human activity recognition using smartphones.
+*European Symposium on Artificial Neural Networks, Computational Intelligence
+and Machine Learning*. [UCI dataset](https://doi.org/10.24432/C54S4K).
+
+Friedman, J., Hastie, T., & Tibshirani, R. (2010). Regularization paths
+for generalized linear models via coordinate descent. *Journal of
+Statistical Software, 33*(1), 1–22. <https://doi.org/10.18637/jss.v033.i01>
+
+Jolliffe, I. T., & Cadima, J. (2016). Principal component analysis: A review and recent developments. *Philosophical Transactions of the
+Royal Society A, 374*, 20150202. <https://doi.org/10.1098/rsta.2015.0202>
