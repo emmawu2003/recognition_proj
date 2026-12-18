@@ -2,7 +2,10 @@
 title: "When Are Five Components Enough?"
 subtitle: "Confidence-Gated Smartphone Activity Recognition for Unseen Participants"
 author: "Di Wu and Clara Bowman"
-date: "Biostat 625 Final Project · December 2026"
+date: |
+  Biostat 625 Final Project · December 2026\
+  <https://github.com/emmawu2003/recognition_proj>
+
 output:
   pdf_document:
     number_sections: true
@@ -12,6 +15,13 @@ geometry: margin=1in
 header-includes:
   - \usepackage{booktabs}
   - \usepackage{graphicx}
+  - \usepackage[font=small,skip=4pt]{caption}
+  - \setlength{\textfloatsep}{8pt plus 2pt minus 2pt}
+  - \setlength{\intextsep}{8pt plus 2pt minus 2pt}
+  - \renewcommand{\topfraction}{0.9}
+  - \renewcommand{\bottomfraction}{0.8}
+  - \renewcommand{\textfraction}{0.1}
+  - \renewcommand{\floatpagefraction}{0.8}
 abstract: |
   We evaluated whether a five-component classifier could reduce the use of
   50-component specialist models for smartphone activity recognition on unseen
@@ -29,7 +39,7 @@ abstract: |
 
 Smartphone-based human activity recognition uses accelerometer and gyroscope
 signals to distinguish activities such as walking, sitting, and standing
-(Anguita et al., 2013). Features derived from these signals can be redundant,
+(Anguita et al., 2013). This is important for a variety of device functions such as activity tracking and fall detection However, phones typically operate with a limited battery, giving a clear motivation for making recognition algorithms efficient.Features derived from these signals can be redundant,
 and the amount of information needed to distinguish activities can vary. A
 classifier that uses a compact representation where possible could reduce
 computation during repeated prediction. Differences in how people move make
@@ -62,7 +72,7 @@ sitting and standing and variation across participants within the same
 activity (Figure \ref{fig:eda}).
 
 ```{=latex}
-\begin{figure}[htbp]
+\begin{figure}[!htb]
 \centering
 \includegraphics[width=\linewidth,height=0.30\textheight,keepaspectratio]{results/eda_figure.png}
 \caption{Training-set exploratory analysis. (a) The first two principal components by activity.
@@ -151,9 +161,9 @@ validation windows and achieved macro-F1 of 0.8803, just above the
 selection floor of 0.8802 (Figure \ref{fig:routing}).
 
 ```{=latex}
-\begin{figure}[htbp]
+\begin{figure}[!htb]
 \centering
-\includegraphics[width=0.84\linewidth,height=0.32\textheight,keepaspectratio]{results/validation_curve.png}
+\includegraphics[width=0.84\linewidth,height=0.24\textheight,keepaspectratio]{results/validation_curve.png}
 \caption{Participant-grouped validation macro-F1 against early-exit rate.
 The dashed line is the selection floor. The black dot marks the highest
 early-exit rate among eligible candidates.}
@@ -162,7 +172,7 @@ early-exit rate among eligible candidates.}
 ```
 
 ```{=latex}
-\begin{table}[htbp]
+\begin{table}[!htb]
 \centering
 \caption{Performance on 2,947 windows from nine held-out participants.
 CPU time is the median for the full test batch.}
@@ -250,13 +260,17 @@ Statistical Software, 33*(1), 1–22. <https://doi.org/10.18637/jss.v033.i01>
 Jolliffe, I. T., & Cadima, J. (2016). Principal component analysis: A review and recent developments. *Philosophical Transactions of the
 Royal Society A, 374*, 20150202. <https://doi.org/10.1098/rsta.2015.0202>
 
+# Member Contributions
+
+The project was primarily split the following way: Clara was responsible for EDA, visualization and formatting of presentation and report while Di was responsible for the model pipeline. However, both participants collaborated throughout the entire process. 
+
 # Use of AI
 
 The authors independently developed the project idea, research question,
 and overall experimental design. The project used the publicly available
 UCI smartphone activity recognition dataset. No private data were shared
-with ChatGPT. The authors used ChatGPT to consolidate and correct R code,
+with ChatGPT. The authors used ChatGPT and Claude Code to consolidate and correct R code,
 including combining the exploratory analysis and plotting notebook with
 the model-training and evaluation notebook into a single R Markdown file.
 ChatGPT also suggested a structure for the report and helped refine its
-language for clarity and concision.
+language for clarity and concision. All suggested changes to code or the report were reviewed by the authors before implementing them.
